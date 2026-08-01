@@ -1,0 +1,54 @@
+{
+  "$schema": "../schema/app.schema.json",
+  "name": "VideoSR",
+  "slug": "video-sr",
+  "version": "1.0.0",
+  "author": {
+    "name": "idea2realClaw",
+    "github": "idea2realClaw",
+    "email": ""
+  },
+  "description": {
+    "short": "AI video & image super-resolution web app running on-device on the Snapdragon NPU (Hexagon) via QAI AppBuilder, powered by Real-ESRGAN.",
+    "long": "VideoSR is a Flask web application that upscales images and videos 4x using Real-ESRGAN on Qualcomm's Hexagon NPU via QAI AppBuilder. It prepares the required DLC models, runs inference locally and offline on Snapdragon X Elite / X Plus devices, and serves a browser UI on localhost:5000 for single-file and batch super-resolution. It degrades gracefully to CPU when no NPU is available."
+  },
+  "category": "vision",
+  "tags": ["super-resolution", "video", "image", "real-esrgan", "npu", "hexagon", "on-device", "webui", "offline"],
+  "license": "MIT",
+  "homepage": "https://github.com/idea2realClaw/VideoSR",
+  "source": "https://github.com/idea2realClaw/VideoSR",
+  "screenshot": "",
+  "screenshots": [],
+  "demoVideo": "",
+  "models": [
+    {
+      "name": "Real-ESRGAN x4plus",
+      "type": "vision",
+      "runtime": "QNN",
+      "precision": "float",
+      "source": "https://aihub.qualcomm.com/compute/models/real_esrgan_x4plus",
+      "sizeMB": 0
+    }
+  ],
+  "requirements": {
+    "os": ["windows-arm64", "linux-aarch64"],
+    "python": ">=3.10",
+    "qai_appbuilder": ">=2.24.0",
+    "dependencies": ["Flask", "Flask-CORS", "opencv-python", "Pillow", "numpy"],
+    "hardware": {
+      "npu": "Snapdragon X Elite / X Plus",
+      "minRamGB": 16
+    }
+  },
+  "run": {
+    "setup": "pip install -r requirements.txt",
+    "windows": "python server.py",
+    "command": "python server.py",
+    "entrypoint": "server.py",
+    "port": 5000
+  },
+  "official": false,
+  "hidden": false,
+  "createdAt": "2026-07-31",
+  "updatedAt": "2026-07-31"
+}

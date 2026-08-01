@@ -65,6 +65,7 @@ from qai.chat.application.use_cases._workspace_context import (
 from qai.chat.domain.template_i18n import (
     normalize_ui_language as _domain_normalize_ui_language,
 )
+from qai.chat.infrastructure.longterm_memory import load_longterm_memory
 from qai.platform.logging import get_logger
 
 _log = get_logger(__name__)
@@ -2001,7 +2002,31 @@ class RichSystemPromptBuilder(SystemPromptBuilderPort):
         ``additional_context`` directive — ``extra["hook_context"]``). Kept in
         the same method so all four prompt-assembly call sites pick it up with
         no extra wiring. Absent/blank → nothing appended (unchanged).
+
+        System-level long-term memory is spliced FIRST: it is the agent's
+        unconditional, query-independent identity / value system, so it must
+        precede the per-query ``<past_experiences>`` recall. The block already
+        carries its own inner ``<identity>`` / ``<dna>`` / ``<soul>`` /
+        ``<memory>`` section tags.
+
+        Resolution: a caller may pre-seed ``extra["longterm_memory"]`` (e.g.
+        tests); otherwise the block is loaded on demand via the system-level
+        :func:`qai.chat.infrastructure.longterm_memory.load_longterm_memory`
+        (filesystem-backed, stateless — re-reads the four ``memory/*.md``
+        files on every turn so edits take effect immediately). This keeps the
+        ``layered-chat`` contract intact: the *application* use case never
+        imports infrastructure; the adapter (which is allowed to) does.
         """
+        longterm = extra.get("longterm_memory")
+        if not (isinstance(longterm, str) and longterm.strip()):
+            longterm = load_longterm_memory()
+        if isinstance(longterm, str) and longterm.strip():
+            prompt = (
+                prompt
+                + "\n\n<longterm_memory>\n"
+                + longterm.strip()
+                + "\n</longterm_memory>"
+            )
         memory = extra.get("memory_context")
         if isinstance(memory, str) and memory.strip():
             prompt = (

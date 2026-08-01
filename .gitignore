@@ -6,3 +6,7 @@ build/
 __pycache__/
 *.pyc
 script/qai_appbuilder/libs/
+
+# Local tooling / accidental artifacts — never commit
+nul
+.workbuddy/

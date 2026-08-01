@@ -16,6 +16,9 @@ On-device AI apps built by **the community**, powered by the Qualcomm NPU via
     <td align="center" valign="top" width="33%"><a href="https://github.com/qualcomm/qai-appbuilder/tree/main/samples/ComputerVision/video_object_tracking/track_anything"><img src="../samples/ComputerVision/video_object_tracking/track_anything/assets/screenshot.png" alt="Track-Anything" width="260"></a><br><a href="https://github.com/qualcomm/qai-appbuilder/tree/main/samples/ComputerVision/video_object_tracking/track_anything"><b>Track-Anything</b></a><br><sub><code>vision</code> · by <a href="https://github.com/tim202503">@tim202503</a></sub><br><sub>Click a target in any video and track it frame-by-frame with XMem segmentation, running fully on the Snapdragon NPU.</sub></td>
     <td align="center" valign="top" width="33%"><a href="https://github.com/YeWenxuan64/Edge_Inferencer"><img src="edge-inferencer/assets/screenshot.png" alt="Edge Inferencer" width="260"></a><br><a href="https://github.com/YeWenxuan64/Edge_Inferencer"><b>Edge Inferencer</b></a><br><sub><code>other</code> · by <a href="https://github.com/YeWenxuan64">@YeWenxuan64</a></sub><br><sub>Reusable QNN inference executors (single/multi-process, async, shared-memory) for running models on the Snapdragon NPU, with a runnable demo.</sub></td>
   </tr>
+  <tr>
+    <td align="center" valign="top" width="33%"><em>no screenshot</em><br><a href="https://github.com/idea2realClaw/VideoSR"><b>VideoSR</b></a><br><sub><code>vision</code> · by <a href="https://github.com/idea2realClaw">@idea2realClaw</a></sub><br><sub>AI video & image super-resolution web app running on-device on the Snapdragon NPU (Hexagon) via QAI AppBuilder, powered by Real-ESRGAN.</sub></td>
+  </tr>
 </table>
 <!-- GALLERY:END -->
 
@@ -38,12 +41,13 @@ On-device AI apps built by **the community**, powered by the Qualcomm NPU via
 | [Real-ESRGAN x4plus](https://github.com/qualcomm/qai-appbuilder/tree/main/samples/ComputerVision/Super_Resolution/real_esrgan_x4plus) | vision | shengtin | Upscale any image 4× with Real-ESRGAN x4plus, running fully on the Snapdragon NPU (HTP) via QAI AppBuilder. |
 | [Track-Anything](https://github.com/qualcomm/qai-appbuilder/tree/main/samples/ComputerVision/video_object_tracking/track_anything) | vision | [@tim202503](https://github.com/tim202503) | Click a target in any video and track it frame-by-frame with XMem segmentation, running fully on the Snapdragon NPU. |
 | [Edge Inferencer](https://github.com/YeWenxuan64/Edge_Inferencer) | other | [@YeWenxuan64](https://github.com/YeWenxuan64) | Reusable QNN inference executors (single/multi-process, async, shared-memory) for running models on the Snapdragon NPU, with a runnable demo. |
+| [VideoSR](https://github.com/idea2realClaw/VideoSR) | vision | [@idea2realClaw](https://github.com/idea2realClaw) | AI video & image super-resolution web app running on-device on the Snapdragon NPU (Hexagon) via QAI AppBuilder, powered by Real-ESRGAN. |
 <!-- APPS_TABLE:END -->
 
 ## 🙌 App Contributors
 
 <!-- CONTRIBUTORS:START -->
-shengtin, [@tim202503](https://github.com/tim202503), [@YeWenxuan64](https://github.com/YeWenxuan64)
+[@idea2realClaw](https://github.com/idea2realClaw), shengtin, [@tim202503](https://github.com/tim202503), [@YeWenxuan64](https://github.com/YeWenxuan64)
 <!-- CONTRIBUTORS:END -->
 
 

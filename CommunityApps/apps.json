@@ -1,9 +1,14 @@
 {
   "generatedAt": "unknown",
-  "count": 3,
+  "count": 4,
   "discussions": "https://github.com/qualcomm/qai-appbuilder/discussions/categories/show-and-tell",
   "issues": "https://github.com/qualcomm/qai-appbuilder/issues",
   "contributors": [
+    {
+      "name": "idea2realClaw",
+      "github": "idea2realClaw",
+      "apps": 1
+    },
     {
       "name": "shengtin",
       "github": "",
@@ -91,6 +96,32 @@
       "homepage": "https://github.com/YeWenxuan64/Edge_Inferencer",
       "source": "https://github.com/YeWenxuan64/Edge_Inferencer",
       "createdAt": "2026-07-30"
+    },
+    {
+      "slug": "video-sr",
+      "name": "VideoSR",
+      "path": "video-sr",
+      "category": "vision",
+      "official": false,
+      "author": "idea2realClaw",
+      "authorGithub": "idea2realClaw",
+      "short": "AI video & image super-resolution web app running on-device on the Snapdragon NPU (Hexagon) via QAI AppBuilder, powered by Real-ESRGAN.",
+      "tags": [
+        "super-resolution",
+        "video",
+        "image",
+        "real-esrgan",
+        "npu",
+        "hexagon",
+        "on-device",
+        "webui",
+        "offline"
+      ],
+      "screenshot": "",
+      "run": "python server.py",
+      "homepage": "https://github.com/idea2realClaw/VideoSR",
+      "source": "https://github.com/idea2realClaw/VideoSR",
+      "createdAt": "2026-07-31"
     }
   ]
 }

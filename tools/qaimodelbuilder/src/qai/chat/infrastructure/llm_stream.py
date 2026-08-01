@@ -218,6 +218,13 @@ _CHAT_CONTROL_KEYS: frozenset[str] = frozenset(
         # pure noise (and ``workspace_context_files`` can be tens of KB).
         "_session_workspace_root",
         "workspace_context_files",
+        # System-level long-term memory block (assembled <identity>/<dna>/
+        # <soul>/<memory> sections from memory/*.md). Normally loaded on demand
+        # by the system-prompt builder, but a caller may pre-seed it on
+        # ``extra`` (tests / overrides). Either way its content is inlined into
+        # the system prompt, so it must never leak onto the wire as a body
+        # field. Mirrors ``workspace_context_files`` above.
+        "longterm_memory",
         # Per-turn runtime debug flags stashed by ``StreamChatUseCase._run``
         # from the forge-config ``service_launch`` reader (prompt_debug /
         # show_prompt_in_ui). Consumed by the use case only (console dump +
