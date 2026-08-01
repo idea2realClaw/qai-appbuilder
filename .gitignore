@@ -10,3 +10,6 @@ script/qai_appbuilder/libs/
 # Local tooling / accidental artifacts — never commit
 nul
 .workbuddy/
+
+# Long-term memory files — local only, never commit
+memory/
