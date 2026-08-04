@@ -1,5 +1,5 @@
 @echo off
-
+title QAI Appbuilder
 REM ---------------------------------------------------------------------
 REM Copyright (c) 2026 Qualcomm Technologies, Inc. and/or its subsidiaries.
 REM SPDX-License-Identifier: BSD-3-Clause

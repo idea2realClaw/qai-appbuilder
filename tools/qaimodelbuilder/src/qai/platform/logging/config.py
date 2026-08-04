@@ -14,6 +14,7 @@ Public API is intentionally small: ``configure_logging`` and ``get_logger``.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import sys
 from typing import Any, Literal
@@ -52,6 +53,28 @@ def _add_request_context(_: Any, __: str, event_dict: EventDict) -> EventDict:
 def _add_log_level(_: Any, method_name: str, event_dict: EventDict) -> EventDict:
     event_dict["level"] = method_name.upper() if method_name != "warn" else "WARNING"
     return event_dict
+
+
+class _ConsoleRenderer(structlog.dev.ConsoleRenderer):
+    """ConsoleRenderer that paints ``key=value`` VALUES yellow, not magenta.
+
+    structlog's default column palette renders every structured ``key=value``
+    VALUE in magenta (ANSI 35), which the WebUI log panel (``ansi.ts`` maps
+    SGR 35 → ``#bc8cff``) shows as purple — operators asked for yellow
+    instead. We override ONLY that one column style; level / timestamp /
+    key colours keep their defaults. ``ColumnStyles`` is a frozen dataclass,
+    so we ``dataclasses.replace`` the single ``kv_value`` entry before the
+    renderer builds its columns (``_configure_columns`` reads
+    ``self._styles.kv_value``). The override is a no-op when colours are
+    disabled (plain styles carry no ANSI).
+    """
+
+    @classmethod
+    def get_default_column_styles(cls, colors: bool, force_colors: bool = False):  # type: ignore[override]
+        styles = super().get_default_column_styles(colors, force_colors)
+        if not colors:
+            return styles
+        return dataclasses.replace(styles, kv_value="\x1b[33m")  # yellow
 
 
 def configure_logging(
@@ -101,7 +124,7 @@ def configure_logging(
         renderer = structlog.processors.JSONRenderer(sort_keys=True)
         shared_processors.append(structlog.processors.format_exc_info)
     else:
-        renderer = structlog.dev.ConsoleRenderer(
+        renderer = _ConsoleRenderer(
             colors=getattr(resolved_stream, "isatty", lambda: False)(),
             sort_keys=True,
         )

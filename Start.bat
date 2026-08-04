@@ -1,4 +1,5 @@
 @echo off
+title QAI Appbuilder
 REM ============================================================
 REM  QAI AppBuilder 启动菜单
 REM  调用官方 qaimodelbuilder 启动器

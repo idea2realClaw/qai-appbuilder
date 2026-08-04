@@ -3150,6 +3150,63 @@ export const useChatTabsStore = defineStore("chatTabs", {
     },
 
     /**
+     * Append channel-synced messages (a WeChat / Feishu inbound message or
+     * its assistant reply) to EVERY open tab bound to `conversationId`.
+     *
+     * Called from the global-events handler (App.vue) when a
+     * `wechat_update_conv` / `feishu_update_conv` frame arrives. The backend
+     * broadcasts the new turn keyed by the REAL conversation id (see
+     * `_channel_webui_broadcast.py`); without this, an open chat pane never
+     * reflected messages that entered through a channel transport — only the
+     * sidebar refreshed (the "微信消息 WebUI 聊天区看不到" bug). Tabs that
+     * are NOT showing the conversation are left untouched; a later
+     * `selectConversation` hydrates them from the persisted history. Frames
+     * whose role is not user / assistant are skipped (channel sync carries
+     * only those two). Best-effort: a no-op when no tab is bound.
+     */
+    appendChannelMessages(
+      conversationId: ConversationId,
+      frames: ReadonlyArray<{
+        role: string;
+        content: string;
+        timestamp?: number;
+      }>,
+    ): void {
+      if (frames.length === 0) {
+        return;
+      }
+      const targets = this.tabs.filter(
+        (t) => t.kind !== "subagent" && t.conversationId === conversationId,
+      );
+      if (targets.length === 0) {
+        return;
+      }
+      for (const tab of targets) {
+        const appended: ChatMessage[] = [];
+        for (const frame of frames) {
+          if (frame.role !== "user" && frame.role !== "assistant") {
+            continue;
+          }
+          appended.push({
+            id: nextMessageId(),
+            role: frame.role,
+            content: frame.content,
+            createdAt:
+              typeof frame.timestamp === "number"
+                ? frame.timestamp
+                : Date.now(),
+            conversationId,
+          });
+        }
+        if (appended.length > 0) {
+          this._patchTab(tab.id, {
+            messages: [...tab.messages, ...appended],
+          });
+        }
+      }
+    },
+
+    /**
      * Open a sub-agent's conversation in a NEW tab so the user can inspect
      * its transcript and take over the conversation (V2 enhancement; the
      * agent capability lives inside the ordinary `qai.chat` flow).

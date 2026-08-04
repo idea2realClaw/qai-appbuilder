@@ -398,6 +398,26 @@ function startAppMount(): void {
           typeof evt.conv_id === "string" ? evt.conv_id : "";
         if (convId !== "") {
           void conversations.fetch();
+          // Also append the NEW turn into any open chat tab bound to this
+          // conversation so the WebUI chat pane reflects channel traffic
+          // live (not just the sidebar). The frame carries
+          // `messages: [{role, content, timestamp}]` (role user = inbound
+          // channel message, assistant = the reply). Tabs not showing this
+          // conversation are untouched and hydrate from persisted history on
+          // open. Best-effort; degrades silently on a malformed frame.
+          const rawMessages = Array.isArray(evt.messages)
+            ? (evt.messages as ReadonlyArray<Record<string, unknown>>)
+            : [];
+          const frames = rawMessages
+            .map((m) => ({
+              role: typeof m.role === "string" ? m.role : "",
+              content: typeof m.content === "string" ? m.content : "",
+              timestamp: typeof m.timestamp === "number" ? m.timestamp : 0,
+            }))
+            .filter((m) => m.role !== "" && m.content !== "");
+          if (frames.length > 0) {
+            chatTabs.appendChannelMessages(convId, frames);
+          }
         }
       }
     },
