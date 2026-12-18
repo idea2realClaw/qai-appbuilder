@@ -22,6 +22,17 @@ import time
 import numpy as np
 from qai_appbuilder import appbuilder
 
+# Suppress the benign native "Error 0x200: failed to close queue" line that the
+# HTP/fastRPC runtime writes to fd 2 at DSP-queue teardown. It bypasses the QNN
+# logger and sys.stderr, so only an fd-2 filter can hide it. Installed here (at
+# import) so every consumer of qai_appbuilder is covered. Opt out with
+# QAI_KEEP_QUEUE_WARNING=1. Never let this break the import.
+try:
+    from qai_appbuilder import _stderr_filter
+    _stderr_filter.install()
+except Exception:
+    pass
+
 QNN_SYSTEM_LIB = "QnnSystem.dll"
 QNN_LIB_EXT = ".dll"
 QNN_LIB_PRE = ""
@@ -53,10 +64,68 @@ g_base_path = (_path_env if _path_env else "") + os.pathsep + g_base_path + os.p
 # To make lifecycle management safe we:
 #   1. Track every live context object in a weak registry.
 #   2. Expose a module-level ``release_all()`` that deterministically releases
-#      every registered context.
-#   3. Register ``release_all()`` as an ``os.register_at_fork(before=...)``
-#      handler so the parent's C++ state is drained *before* any fork, leaving
-#      the child with a clean slate.
+#      every registered context. This is an OPT-IN helper the caller may invoke
+#      explicitly; it is intentionally NOT wired to any fork handler.
+#
+# NOTE (issue #122): earlier revisions registered an ``os.register_at_fork``
+# handler to "clean up" around ``fork()``. Both variants proved harmful and are
+# deliberately NOT used:
+#   * ``before=release_all`` drains the *parent's* live contexts on every fork,
+#     so a caller that keeps a context across a fork loses it ("context has
+#     been released").
+#   * ``after_in_child`` that nulls ``m_context`` drops the last Python ref in
+#     the child, which fires the pybind ``QNNContext`` destructor -> C++
+#     ``ModelDestroy`` in the child. Because the child inherited the parent's
+#     fastRPC/DSP session fds via ``fork()``, that tears down the DSP session
+#     the parent is still using and the parent's next inference fails with
+#     ``skelExecute ... err 1003``.
+# A plain forked child that never touches QNN and exits via ``os._exit()`` skips
+# C++ destructors entirely, so leaving the contexts untouched across a fork is
+# the correct behavior.
+#
+# --------------------------------------------------------------------------
+# Recommended patterns for concurrent / multi-process QNN usage
+# --------------------------------------------------------------------------
+# 1) Multi-threading (preferred for "front-end thread + inference thread"):
+#    a single QNNContext's Inference() may be called repeatedly, sequentially,
+#    from ONE dedicated worker thread while other Python threads (e.g. a GUI
+#    main thread) keep running. The pybind layer releases the GIL for the
+#    duration of the blocking C++ call (see issue #97 fix), so this pattern
+#    does not block unrelated Python work. Two threads must NOT call
+#    Inference() concurrently on two different QNNContext objects — that is a
+#    separate, still-unsupported case due to QNN backend internal
+#    characteristics (see issue #97 discussion), not something GIL release
+#    changes.
+#
+#         ctx = QNNContext(model_name=..., model_path=...)
+#         worker = threading.Thread(target=lambda: ctx.Inference(data))
+#         worker.start()          # main thread stays responsive
+#         worker.join()
+#
+# 2) Multi-process split (e.g. front-end process + back-end inference
+#    process): fork() the child BEFORE any process in the tree has
+#    initialized QNN (i.e. before the first QNNContext() / QNNConfig.Config()
+#    call). Each process then creates and owns its own QNNContext
+#    independently - this is fully supported and imposes no restriction.
+#
+#         if os.fork() == 0:
+#             ctx = QNNContext(...)   # child's own context - always safe
+#             ...
+#         else:
+#             ctx = QNNContext(...)   # parent's own context - always safe
+#             ...
+#
+#    Calling fork() AFTER a process has already initialized QNN, and then
+#    trying to use/create QNN contexts in the child, is explicitly
+#    UNDEFINED BEHAVIOR: the child inherits FastRPC/DSP session file
+#    descriptors and backend library static state from the parent, and no
+#    safe way to rebuild independent QNN state in that child exists today
+#    (see issue #97; a raw dlopen() on the same .so returns the parent's
+#    already-loaded instance, not a fresh one). Do not rely on it working,
+#    even if the code above did not raise.
+#
+# Child processes that themselves want to use QNN should create their own
+# contexts (and may call ``release_all()`` first if desired).
 import threading
 import weakref
 
@@ -81,8 +150,9 @@ def release_all():
 
     This drains the active-context registry and calls ``release()`` on each
     registered object. It is safe to call multiple times (each ``release()``
-    is idempotent) and is registered as a pre-fork handler so child processes
-    never inherit live C++ context state.
+    is idempotent). It is an explicit, opt-in helper - it is NOT registered as
+    a fork handler (see the note above for why automatic fork-time cleanup was
+    removed).
     """
     with _active_contexts_lock:
         contexts = list(_active_contexts)
@@ -92,14 +162,6 @@ def release_all():
         except Exception as e:  # never let cleanup raise
             print(f"[WARN] release_all: failed to release a context: {e}")
 
-
-# Register the pre-fork handler exactly once. ``register_at_fork`` only exists
-# on platforms that support fork (POSIX); guard accordingly.
-if hasattr(os, "register_at_fork"):
-    try:
-        os.register_at_fork(before=release_all)
-    except (RuntimeError, ValueError):
-        pass
 
 
 def timer(func):
@@ -239,6 +301,22 @@ class OnnxRuntimeContext:
             return ortq.get_qnn_gpu_path()
         return ortq.get_qnn_htp_path()
 
+    @staticmethod
+    def _model_has_epcontext(model_path):
+        """Return True if the ONNX graph already contains an EPContext node.
+
+        Such models are precompiled QNN context wrappers and must be loaded
+        directly (never recompiled). Detection reads only the graph structure
+        (no external data); any failure conservatively returns False so the
+        normal compile path is used.
+        """
+        try:
+            import onnx
+            m = onnx.load(model_path, load_external_data=False)
+            return any(n.op_type == "EPContext" for n in m.graph.node)
+        except Exception:
+            return False
+
     def _build_qnn_session(self, ort, ortq, use_context_cache: bool):
         """Build a single QNN/HTP ORT InferenceSession.
 
@@ -311,6 +389,18 @@ class OnnxRuntimeContext:
         # place mirrors the proven yolov8_det-npu.py path.
         so.add_provider_for_devices([chosen_device], self._provider_options)
         print(f"[OnnxRuntimeContext]use_context_cache: {use_context_cache}")
+        if self._model_has_epcontext(self.model_path):
+            # The model is ALREADY a precompiled EPContext wrapper (its graph
+            # contains an EPContext node pointing at a QNN *_qairt_context.bin).
+            # Do NOT set ep.context_enable / ep.context_file_path here: asking the
+            # QNN EP to *recompile* an already-compiled context makes it return a
+            # NULL EPContext node ("OrtEp::Compile() returned a NULL EPContext
+            # node"), after which the CPU fallback cannot run the QNN-sourced
+            # EPContext node. Just load it directly and let the QNN EP consume
+            # the embedded/adjacent context binary.
+            print("[OnnxRuntimeContext] Model is already an EPContext graph; "
+                  "loading precompiled QNN context directly (no recompile).")
+            return ort.InferenceSession(self.model_path, so)
         if use_context_cache:
             # Compile/serialize the QNN HTP graph into an EPContext binary that
             # sits next to the model. On subsequent runs ORT loads the prebuilt
@@ -414,7 +504,7 @@ class OnnxRuntimeContext:
         if arr.dtype != target_dtype:
             arr = arr.astype(target_dtype, copy=False)
 
-        if arr.ndim == 1 and expected_shape:
+        if arr.ndim <= 1 and expected_shape:
             concrete = [d for d in expected_shape if isinstance(d, int) and d > 0]
             if len(concrete) == len(expected_shape):
                 expected_size = 1
@@ -447,25 +537,25 @@ class OnnxRuntimeContext:
 
         return self.session.run([o.name for o in self._outputs], feed)
 
-    def getInputShapes(self):
+    def getInputShapes(self, graph_index: int = 0):
         return [self._shape_list(i.shape) for i in self._inputs]
 
-    def getOutputShapes(self):
+    def getOutputShapes(self, graph_index: int = 0):
         return [self._shape_list(o.shape) for o in self._outputs]
 
-    def getInputDataType(self):
+    def getInputDataType(self, graph_index: int = 0):
         return [_onnx_dtype_to_simple(i.type) for i in self._inputs]
 
-    def getOutputDataType(self):
+    def getOutputDataType(self, graph_index: int = 0):
         return [_onnx_dtype_to_simple(o.type) for o in self._outputs]
 
-    def getGraphName(self):
+    def getGraphName(self, graph_index: int = 0):
         return self.model_name
 
-    def getInputName(self):
+    def getInputName(self, graph_index: int = 0):
         return [i.name for i in self._inputs]
 
-    def getOutputName(self):
+    def getOutputName(self, graph_index: int = 0):
         return [o.name for o in self._outputs]
 
     def getProfilingEvent(self, eventType):
@@ -488,12 +578,6 @@ class OnnxRuntimeContext:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.release()
         return False
-
-    def __del__(self):
-        try:
-            self.release()
-        except Exception:
-            pass
 
 
 class LogLevel:
@@ -644,9 +728,15 @@ class _QNNContextBase:
     - resource cleanup (deterministic, idempotent release - issue#109)
     """
 
-    # Set True once the underlying C++ context has been released. Guards against
-    # repeated release (e.g. via gc.collect()) and operating on a stale context.
-    _released = False
+    def __init__(self):
+        # Instance-level flag: set True once the underlying C++ context has been
+        # released. Declared here (not as a class attribute) so each instance
+        # gets its own independent flag and there is no risk of the class-level
+        # default being read before the first write.
+        self._released = False
+        # issue#97: record the PID that created this context so we can detect
+        # inherited instances in fork()ed children and skip C++ teardown.
+        self._creator_pid = os.getpid()
 
     def _validate_model_path(self):
         if self.model_path == "None":
@@ -663,50 +753,59 @@ class _QNNContextBase:
 
     def _ensure_live(self, op: str):
         """Raise if the context has already been released (issue#109, issue#4)."""
+        # issue#97: detect inherited context in a fork()ed child.
+        if getattr(self, "_creator_pid", None) is not None and os.getpid() != self._creator_pid:
+            raise RuntimeError(
+                f"Cannot perform '{op}': this QNN context was created in process "
+                f"{self._creator_pid} and inherited via fork() into child process "
+                f"{os.getpid()}. The inherited QNN/FastRPC state cannot be used "
+                f"safely. Use multiprocessing with the 'spawn' start method, or "
+                f"create the child process before initializing QNN."
+            )
         if getattr(self, "_released", False) or getattr(self, "m_context", None) is None:
             raise RuntimeError(
                 f"Cannot perform '{op}': context "
                 f"'{getattr(self, 'model_name', '<unknown>')}' has been released."
             )
 
-    def _call_ctx_getter(self, method_name: str):
+    def _call_ctx_getter(self, method_name: str, graph_index: int = 0):
         self._ensure_live(method_name)
         method = getattr(self.m_context, method_name)
         if hasattr(self, "proc_name"):
             return method(self.proc_name)
-        return method()
+        return method(graph_index)
 
     # issue#24
-    def getInputShapes(self):
-        return self._call_ctx_getter("getInputShapes")
+    def getInputShapes(self, graph_index: int = 0):
+        return self._call_ctx_getter("getInputShapes", graph_index)
 
-    def getOutputShapes(self):
-        return self._call_ctx_getter("getOutputShapes")
+    def getOutputShapes(self, graph_index: int = 0):
+        return self._call_ctx_getter("getOutputShapes", graph_index)
 
-    def getInputDataType(self):
-        return self._call_ctx_getter("getInputDataType")
+    def getInputDataType(self, graph_index: int = 0):
+        return self._call_ctx_getter("getInputDataType", graph_index)
 
-    def getOutputDataType(self):
-        return self._call_ctx_getter("getOutputDataType")
+    def getOutputDataType(self, graph_index: int = 0):
+        return self._call_ctx_getter("getOutputDataType", graph_index)
 
-    def getGraphName(self):
-        return self._call_ctx_getter("getGraphName")
+    def getGraphName(self, graph_index: int = 0):
+        return self._call_ctx_getter("getGraphName", graph_index)
 
-    def getInputName(self):
-        return self._call_ctx_getter("getInputName")
+    def getInputName(self, graph_index: int = 0):
+        return self._call_ctx_getter("getInputName", graph_index)
 
-    def getOutputName(self):
-        return self._call_ctx_getter("getOutputName")
+    def getOutputName(self, graph_index: int = 0):
+        return self._call_ctx_getter("getOutputName", graph_index)
     
     def getProfilingEvent(self, eventType):
         self._ensure_live("getProfilingEvent")
         return self.m_context.getProfilingEvent(eventType)
 
-    def _inference_and_reshape(self, input, infer_fn):
+    def _inference_and_reshape(self, input, infer_fn, graph_index: int = 0):
         self._ensure_live("Inference")
         input = reshape_input(input)
         output = infer_fn(input)
-        outputshape_list = self.getOutputShapes()
+        outputshape_list = self.getOutputShapes(graph_index)
         output = reshape_output(output, outputshape_list)
         return output
 
@@ -724,6 +823,20 @@ class _QNNContextBase:
         if getattr(self, "_released", False):
             return
         self._released = True
+        # issue#97: in a fork()ed child, do NOT call del on the inherited C++
+        # context — the pybind destructor would trigger QNN teardown APIs
+        # (contextFree, backendFree) via inherited FastRPC fds, corrupting the
+        # parent's DSP session. Simply drop the Python reference; the C++ side
+        # has its own PID guard in ~QnnInferenceEngine() as a safety net. The
+        # leaked C++ object is reclaimed by the OS when the child exits.
+        creator_pid = getattr(self, "_creator_pid", None)
+        if creator_pid is not None and os.getpid() != creator_pid:
+            self.m_context = None
+            try:
+                _unregister_context(self)
+            except Exception:
+                pass
+            return
         m_context = getattr(self, "m_context", None)
         if m_context is not None:
             self.m_context = None
@@ -745,12 +858,6 @@ class _QNNContextBase:
         self.release()
         return False
 
-    def __del__(self):
-        try:
-            self.release()
-        except Exception:
-            pass
-
 
 class QNNContext(_QNNContextBase):
     """High-level Python wrapper for a AppBuilder model."""
@@ -764,12 +871,14 @@ class QNNContext(_QNNContextBase):
                  input_data_type: str = DataType.FLOAT,
                  output_data_type: str = DataType.FLOAT,
                  deviceID: int = 0,
-                 coreIdsStr: str = "None"
+                 coreIdsStr: str = "None",
+                 enable_graphs=None
                  ) -> None:
         """Load a QNN model from `model_path`
         Args:
             model_path (str): model path
         """
+        super().__init__()
         self.model_path = model_path
         self.model_name = model_name
         self.input_data_type = input_data_type
@@ -786,7 +895,7 @@ class QNNContext(_QNNContextBase):
         backend_lib_path, system_lib_path = self._resolve_lib_paths(backend_lib_path, system_lib_path)
 
         self.m_context = appbuilder.QNNContext(model_name, model_path, backend_lib_path, system_lib_path,
-                                              is_async, input_data_type, output_data_type, deviceID, coreIdsStr)
+                                              is_async, input_data_type, output_data_type, deviceID, coreIdsStr, list(enable_graphs) if enable_graphs else [])
         _register_context(self)
 
     #@timer
@@ -797,7 +906,8 @@ class QNNContext(_QNNContextBase):
 
         return self._inference_and_reshape(
             input,
-            lambda _in: self.m_context.Inference(_in, perf_profile, graphIndex, self.input_data_type, self.output_data_type)
+            lambda _in: self.m_context.Inference(_in, perf_profile, graphIndex, self.input_data_type, self.output_data_type),
+            graph_index=graphIndex
         )
 
     def isOnnxModel(self):
@@ -831,6 +941,7 @@ class QNNContextProc(_QNNContextBase):
         Args:
             model_path (str): model path
         """
+        super().__init__()
         self.model_path = model_path
         self.proc_name = proc_name
         self.input_data_type = input_data_type
@@ -898,7 +1009,8 @@ class QNNLoraContext(_QNNContextBase):
                  input_data_type: str = DataType.FLOAT,
                  output_data_type: str = DataType.FLOAT,
                  deviceID: int = 0,
-                 coreIdsStr: str = "None"
+                 coreIdsStr: str = "None",
+                 enable_graphs=None
                  ) -> None:
         """Load a QNN model from `model_path`
         Args:
@@ -906,6 +1018,8 @@ class QNNLoraContext(_QNNContextBase):
             model_path (str): model path
             bin_files (str) : List of LoraAdapter class objects.
         """
+        super().__init__()
+        self.model_name = model_name
         self.model_path = model_path
         self.lora_adapters = lora_adapters
         self.input_data_type = input_data_type
@@ -920,14 +1034,15 @@ class QNNLoraContext(_QNNContextBase):
         backend_lib_path, system_lib_path = self._resolve_lib_paths(backend_lib_path, system_lib_path)
 
         self.m_context = appbuilder.QNNContext(model_name, model_path, backend_lib_path, system_lib_path, m_lora_adapters,
-                                              is_async, input_data_type, output_data_type, deviceID, coreIdsStr)
+                                              is_async, input_data_type, output_data_type, deviceID, coreIdsStr, list(enable_graphs) if enable_graphs else [])
         _register_context(self)
 
     #@timer
     def Inference(self, input, perf_profile=PerfProfile.DEFAULT, graphIndex=0):
         return self._inference_and_reshape(
             input,
-            lambda _in: self.m_context.Inference(_in, perf_profile, graphIndex, self.input_data_type, self.output_data_type)
+            lambda _in: self.m_context.Inference(_in, perf_profile, graphIndex, self.input_data_type, self.output_data_type),
+            graph_index=graphIndex
         )
 
     def apply_binary_update(self, lora_adapters=None):
@@ -942,8 +1057,6 @@ class QNNLoraContext(_QNNContextBase):
 class QNNShareMemory:
     """High-level Python wrapper for a AppBuilder model."""
 
-    _released = False
-
     def __init__(self,
                  share_memory_name: str = "None",
                  share_memory_size: int = 0,
@@ -952,6 +1065,9 @@ class QNNShareMemory:
         Args:
             model_path (str): model path
         """
+        # Instance-level flag so each QNNShareMemory object tracks its own
+        # release state independently (no shared class-level default).
+        self._released = False
         self.share_memory_name = share_memory_name
         self.m_memory = appbuilder.ShareMemory(share_memory_name, share_memory_size)
         self.share_memory_size = share_memory_size
@@ -976,13 +1092,6 @@ class QNNShareMemory:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.release()
         return False
-
-    #@timer
-    def __del__(self):
-        try:
-            self.release()
-        except Exception:
-            pass
 
 
 class LoraAdapter:  # this will just hold data

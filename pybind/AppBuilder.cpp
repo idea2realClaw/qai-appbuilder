@@ -10,6 +10,7 @@
 #include "common.h"
 #include "Lora.hpp"
 #include <ostream>
+#include <stdexcept>
 
 ShareMemory::ShareMemory(const std::string& share_memory_name, const size_t share_memory_size) {
     m_share_memory_name = share_memory_name;
@@ -23,10 +24,10 @@ ShareMemory::~ShareMemory() {
 
 QNNContext::QNNContext(const std::string& model_name,
                        const std::string& model_path, const std::string& backend_lib_path, const std::string& system_lib_path, 
-                       bool async, const std::string& input_data_type, const std::string& output_data_type, uint32_t deviceID, std::string coreIdsStr) {
+                       bool async, const std::string& input_data_type, const std::string& output_data_type, uint32_t deviceID, std::string coreIdsStr, const std::vector<std::string>& enable_graphs) {
     m_model_name = model_name;
 
-    g_LibAppBuilder.ModelInitialize(model_name, model_path, backend_lib_path, system_lib_path, async, input_data_type, output_data_type, deviceID, coreIdsStr);
+    g_LibAppBuilder.ModelInitialize(model_name, model_path, backend_lib_path, system_lib_path, async, input_data_type, output_data_type, deviceID, coreIdsStr, enable_graphs);
 }
 
 QNNContext::QNNContext(const std::string& model_name, const std::string& proc_name,
@@ -41,41 +42,41 @@ QNNContext::QNNContext(const std::string& model_name, const std::string& proc_na
 QNNContext::QNNContext(const std::string& model_name,
                        const std::string& model_path, const std::string& backend_lib_path, 
                        const std::string& system_lib_path, const std::vector<LoraAdapter>& lora_adapters, 
-                       bool async, const std::string& input_data_type, const std::string& output_data_type, uint32_t deviceID, std::string coreIdsStr) {
-    
+                       bool async, const std::string& input_data_type, const std::string& output_data_type, uint32_t deviceID, std::string coreIdsStr, const std::vector<std::string>& enable_graphs) {
+
     m_model_name = model_name;
     m_lora_adapters = lora_adapters;
 
-    g_LibAppBuilder.ModelInitialize(model_name, model_path, backend_lib_path, system_lib_path, m_lora_adapters, async, input_data_type, output_data_type, deviceID, coreIdsStr);
+    g_LibAppBuilder.ModelInitialize(model_name, model_path, backend_lib_path, system_lib_path, m_lora_adapters, async, input_data_type, output_data_type, deviceID, coreIdsStr, enable_graphs);
 }
 
 // issue#24
-std::vector<std::vector<size_t>> QNNContext::getInputShapes(){
-    return g_LibAppBuilder.getInputShapes(m_model_name);
+std::vector<std::vector<size_t>> QNNContext::getInputShapes(size_t graphIdx){
+    return g_LibAppBuilder.getInputShapes(m_model_name, graphIdx);
 };
 
-std::vector<std::string> QNNContext::getInputDataType(){
-    return g_LibAppBuilder.getInputDataType(m_model_name);
+std::vector<std::string> QNNContext::getInputDataType(size_t graphIdx){
+    return g_LibAppBuilder.getInputDataType(m_model_name, graphIdx);
 };
 
-std::vector<std::vector<size_t>> QNNContext::getOutputShapes(){
-    return g_LibAppBuilder.getOutputShapes(m_model_name);
+std::vector<std::vector<size_t>> QNNContext::getOutputShapes(size_t graphIdx){
+    return g_LibAppBuilder.getOutputShapes(m_model_name, graphIdx);
 };
 
-std::vector<std::string> QNNContext::getOutputDataType(){
-    return g_LibAppBuilder.getOutputDataType(m_model_name);
+std::vector<std::string> QNNContext::getOutputDataType(size_t graphIdx){
+    return g_LibAppBuilder.getOutputDataType(m_model_name, graphIdx);
 };
 
-std::string  QNNContext::getGraphName(){
-    return g_LibAppBuilder.getGraphName(m_model_name);
+std::string  QNNContext::getGraphName(size_t graphIdx){
+    return g_LibAppBuilder.getGraphName(m_model_name, graphIdx);
 };
 
-std::vector<std::string> QNNContext::getInputName(){
-    return g_LibAppBuilder.getInputName(m_model_name);
+std::vector<std::string> QNNContext::getInputName(size_t graphIdx){
+    return g_LibAppBuilder.getInputName(m_model_name, graphIdx);
 };
 
-std::vector<std::string> QNNContext::getOutputName(){
-    return g_LibAppBuilder.getOutputName(m_model_name);
+std::vector<std::string> QNNContext::getOutputName(size_t graphIdx){
+    return g_LibAppBuilder.getOutputName(m_model_name, graphIdx);
 };
 
 std::vector<std::vector<size_t>> QNNContext::getInputShapes(const std::string& proc_name){
@@ -162,9 +163,14 @@ QNNContext::InferenceAsync(const ShareMemory& share_memory, const std::vector<py
     }
 
     std::string perf = perf_profile;
-    return g_LibAppBuilder.ModelInferenceAsync(
-        m_model_name, m_proc_name, share_memory.m_share_memory_name,
-        inputBuffers, inputSize, perf, graphIndex);
+    std::string result;
+    {
+        py::gil_scoped_release release;
+        result = g_LibAppBuilder.ModelInferenceAsync(
+            m_model_name, m_proc_name, share_memory.m_share_memory_name,
+            inputBuffers, inputSize, perf, graphIndex);
+    }
+    return result;
 }
 
 std::vector<py::array>
@@ -173,9 +179,13 @@ QNNContext::InferenceWait(const std::string& request_id, const ShareMemory& shar
     std::vector<uint8_t*> outputBuffers;
     std::vector<size_t>   outputSize;
 
-    bool success = g_LibAppBuilder.ModelWaitInference(
-        request_id, m_proc_name, share_memory.m_share_memory_name,
-        outputBuffers, outputSize);
+    bool success;
+    {
+        py::gil_scoped_release release;
+        success = g_LibAppBuilder.ModelWaitInference(
+            request_id, m_proc_name, share_memory.m_share_memory_name,
+            outputBuffers, outputSize);
+    }
 
     if (!success) {
         QNN_ERR("InferenceWait failed for request_id: %s\n", request_id.c_str());
@@ -226,6 +236,9 @@ bool QNNContext::ApplyBinaryUpdate(const std::vector<LoraAdapter>& lora_adapters
 }
 
 PYBIND11_MODULE(appbuilder, m) {
+    // Initialize all process-lifetime stores now, while normal module import
+    // can report allocation failure and before Python registers atexit work.
+    InitializeRuntimeLifecycleStores();
     m.doc() = R"pbdoc(
         Pybind11 AppBuilder Extension.
         -----------------------
@@ -270,8 +283,8 @@ PYBIND11_MODULE(appbuilder, m) {
         .def(py::init<const std::string&, const size_t>());
 
     py::class_<QNNContext>(m, "QNNContext")
-        .def(py::init<const std::string&, const std::string&, const std::string&, const std::string&, bool, const std::string&, const std::string&, uint32_t, std::string>())
-        .def(py::init<const std::string&, const std::string&, const std::string&, const std::string&, const std::vector<LoraAdapter>&, bool, const std::string&, const std::string&, uint32_t, std::string>())
+        .def(py::init<const std::string&, const std::string&, const std::string&, const std::string&, bool, const std::string&, const std::string&, uint32_t, std::string, const std::vector<std::string>&>())
+        .def(py::init<const std::string&, const std::string&, const std::string&, const std::string&, const std::vector<LoraAdapter>&, bool, const std::string&, const std::string&, uint32_t, std::string, const std::vector<std::string>&>())
         .def(py::init<const std::string&, const std::string&, const std::string&, const std::string&, const std::string&, bool, const std::string&, const std::string&, uint32_t, std::string>())
         .def("Inference", py::overload_cast<const std::vector<py::array>&, const std::string&, size_t, const std::string&, const std::string&>(&QNNContext::Inference))
         .def("Inference", py::overload_cast<const ShareMemory&, const std::vector<py::array>&, const std::string&, size_t, const std::string&, const std::string&>(&QNNContext::Inference))
@@ -283,13 +296,20 @@ PYBIND11_MODULE(appbuilder, m) {
              py::arg("request_id"), py::arg("share_memory"),
              py::arg("output_data_type") = "float")
         .def("ApplyBinaryUpdate", &QNNContext::ApplyBinaryUpdate, "Apply Lora binary update")
-        .def("getInputShapes", py::overload_cast<>(&QNNContext::getInputShapes)) 
-        .def("getInputDataType", py::overload_cast<>(&QNNContext::getInputDataType)) 
-        .def("getOutputShapes", py::overload_cast<>(&QNNContext::getOutputShapes)) 
-        .def("getOutputDataType", py::overload_cast<>(&QNNContext::getOutputDataType)) 
-        .def("getInputName", py::overload_cast<>(&QNNContext::getInputName))
-        .def("getOutputName", py::overload_cast<>(&QNNContext::getOutputName))
-        .def("getGraphName", py::overload_cast<>(&QNNContext::getGraphName)) 
+        .def("getInputShapes", py::overload_cast<size_t>(&QNNContext::getInputShapes),
+             py::arg("graphIdx") = 0)
+        .def("getInputDataType", py::overload_cast<size_t>(&QNNContext::getInputDataType),
+             py::arg("graphIdx") = 0)
+        .def("getOutputShapes", py::overload_cast<size_t>(&QNNContext::getOutputShapes),
+             py::arg("graphIdx") = 0)
+        .def("getOutputDataType", py::overload_cast<size_t>(&QNNContext::getOutputDataType),
+             py::arg("graphIdx") = 0)
+        .def("getInputName", py::overload_cast<size_t>(&QNNContext::getInputName),
+             py::arg("graphIdx") = 0)
+        .def("getOutputName", py::overload_cast<size_t>(&QNNContext::getOutputName),
+             py::arg("graphIdx") = 0)
+        .def("getGraphName", py::overload_cast<size_t>(&QNNContext::getGraphName),
+             py::arg("graphIdx") = 0)
         .def("getInputShapes", py::overload_cast<const std::string&>(&QNNContext::getInputShapes))
         .def("getInputDataType", py::overload_cast<const std::string&>(&QNNContext::getInputDataType))
         .def("getOutputDataType", py::overload_cast<const std::string&>(&QNNContext::getOutputDataType))
@@ -301,5 +321,24 @@ PYBIND11_MODULE(appbuilder, m) {
 
     py::class_<LoraAdapter>(m, "LoraAdapter")
         .def(py::init<const std::string &, const std::vector<std::string> &>());
+
+    // Explicit shutdown API for applications and tests. A shutdown attempted
+    // from an active runtime operation cannot safely wait for itself.
+    m.def("_shutdown_all_models", []() {
+        const auto result = ShutdownAllModels();
+        if (result == ShutdownAllModelsStatus::InActiveOperation) {
+            throw std::runtime_error("_shutdown_all_models cannot run inside an active AppBuilder operation");
+        }
+        if (result == ShutdownAllModelsStatus::Failed) {
+            throw std::runtime_error("_shutdown_all_models failed while destroying one or more QNN engines");
+        }
+    }, "Destroy all remaining QNN engines. Idempotent.");
+
+    // Python atexit is best-effort only: it never throws during interpreter
+    // finalization, and all lifecycle stores were initialized above.
+    auto atexit_mod = py::module_::import("atexit");
+    atexit_mod.attr("register")(py::cpp_function([]() noexcept {
+        (void)ShutdownAllModels();
+    }));
 }
 

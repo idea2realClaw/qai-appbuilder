@@ -9,25 +9,36 @@
 
 project(SampleApp)
 
-
-add_executable(SampleApp SampleApp.cpp)
-
-# SampleApp needs GenieAPILibrary.h. Pull it straight from the GenieAPIService
-# source tree (where it actually lives) rather than relying on the DLL target's
-# POST_BUILD copy into ${BUILD_PATH}/include, which only happens after the DLL
-# is built and races with this target's compile.
-target_include_directories(SampleApp PRIVATE
-    ${CMAKE_SOURCE_DIR}/src/GenieAPIService/src
-    ${BUILD_PATH}/include
+add_executable(SampleApp
+        SampleApp.cpp
+        ${CMAKE_SOURCE_DIR}/src/common/utils.cpp
 )
 
-# Ensure the GenieAPILibrary DLL (and its import lib) is built before SampleApp,
-# so ${BUILD_PATH}/lib/GenieAPILibrary.lib exists at link time.
-add_dependencies(SampleApp GenieAPILibrary)
+target_include_directories(SampleApp PRIVATE
+        ${BUILD_PATH}/include
+        ${CMAKE_SOURCE_DIR}/src/common
+        ${CMAKE_SOURCE_DIR}/src/GenieAPIService
+)
 
-if(WIN32)
-    target_link_libraries(SampleApp PRIVATE
-        ${BUILD_PATH}/lib/GenieAPILibrary.lib
+target_link_libraries(SampleApp PRIVATE
+    GenieAPILibrary
+)
+
+if (UNIX)
+    # Mirrors platform.cmake's LIBAPPBUILDER_ROOT/lib (qai-appbuilder repo root) and
+    # QNN_LIB_PATH; those variables live in the sibling src/GenieAPIService subdirectory
+    # scope and aren't visible here, so the equivalent paths are spelled out directly.
+    target_link_directories(SampleApp PRIVATE
+            ${CMAKE_SOURCE_DIR}/../../../../lib
+            $ENV{QNN_SDK_ROOT}/lib/aarch64-oe-linux-gcc11.2
     )
-endif()
+    # GenieAPILibrary links Genie/appbuilder PRIVATE, so that requirement doesn't
+    # propagate to SampleApp; this executable's own link step must resolve them
+    # directly too, same as GenieAPIService's target_link_libraries in its CMakeLists.
+    target_link_libraries(SampleApp PRIVATE Genie appbuilder)
+    set_target_properties(SampleApp PROPERTIES
+            BUILD_WITH_INSTALL_RPATH TRUE
+            INSTALL_RPATH "$ORIGIN"
+    )
+endif ()
 

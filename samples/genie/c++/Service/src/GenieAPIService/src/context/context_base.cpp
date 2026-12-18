@@ -1,4 +1,4 @@
-//==============================================================================
+﻿//==============================================================================
 //
 // Copyright (c) 2025, Qualcomm Innovation Center, Inc. All rights reserved.
 // 
@@ -8,11 +8,24 @@
 
 #include "context_base.h"
 #include "log.h"
+#include <algorithm>
 
 bool ContextBase::Stop()
 {
     My_Log("BuilderBase::Stop called\n");
     return true;
+}
+
+int ContextBase::SetParams(const std::string &key, const std::string &value)
+{
+    My_Log("BuilderBase::SetParams called\n");
+    return 0;
+}
+
+int ContextBase::ApplyParams()
+{
+    My_Log("BuilderBase::ApplyParams called\n");
+    return 0;
 }
 
 bool ContextBase::SetParamsByConfig(const json &j)
@@ -28,12 +41,18 @@ bool ContextBase::SetParamsByConfig(const json &j)
     for (auto it = sample_config.begin(); it != sample_config.end(); ++it)
     {
         const std::string &key = it.key();
-        if (!j.contains(key))
+        // 请求侧传入的采样参数键名有 "top-k"/"top_k" 两种连字符/下划线写法混用的历史遗留
+        // （config.json 的 sampler schema 用连字符，部分调用方用下划线拼 json），
+        // 这里做双写法容错匹配，避免其中一种写法被静默丢弃、覆盖失效。
+        std::string alt_key = key;
+        std::replace(alt_key.begin(), alt_key.end(), '-', '_');
+        const std::string &lookup_key = j.contains(key) ? key : alt_key;
+        if (!j.contains(lookup_key))
         {
             continue;
         }
 
-        const auto &j_val = j[key];
+        const auto &j_val = j[lookup_key];
         auto &c_val = it.value();
         if (j_val == c_val)
         {
@@ -58,15 +77,15 @@ bool ContextBase::SetParamsByConfig(const json &j)
             continue;
         }
 
-//        if (key == "size")
-//        {
-//            int max_length = std::stoi(value);
-//            if (max_length)
-//            {
-//                max_length_ = max_length;
-//            }
-//            goto ahead;
-//        }
+        if (key == "size")
+        {
+            int max_length = std::stoi(value);
+            if (max_length)
+            {
+                max_length_ = max_length;
+            }
+            goto ahead;
+        }
 
         if ((status = SetParams(key, value)))
         {
@@ -82,7 +101,7 @@ bool ContextBase::SetParamsByConfig(const json &j)
         }
 
         ahead:
-        My_Log{} << "set param sueccessfully: "
+        My_Log{} << "set param successfully: "
                  << "name: " << key << ", "
                  << "value: " << value << "\n";
     }
@@ -128,23 +147,10 @@ void ContextBase::setLoraStrength(const std::string &engineRole,
 
 ContextBase::~ContextBase()
 {
-    My_Log("the context is be destroyed\n");
-}
-
-int ContextBase::SetParams(const std::string &key, const std::string &value)
-{
-    My_Log("BuilderBase::SetParams called\n");
-    return 0;
-}
-
-int ContextBase::ApplyParams()
-{
-    My_Log("BuilderBase::ApplyParams called\n");
-    return 0;
+    My_Log("the context is being destroyed\n");
 }
 
 void ContextBase::Reset()
 {
     My_Log("BuilderBase::Reset called\n");
 }
-

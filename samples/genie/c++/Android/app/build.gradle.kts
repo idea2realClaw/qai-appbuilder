@@ -1,30 +1,47 @@
 import org.gradle.api.tasks.Copy
 import java.io.File
 
-// Use absolute path to build_android output directory
-// From app/build.gradle.kts (Android/app/), go up 2 levels to samples/genie/c++, then to build_android
-val buildOutputDir = file("../../build_android/output/libs/arm64-v8a")
+// Must stay in sync with the QNN_STUB_VERSION build_android.bat actually built (default
+// "v79;v81", ';'-separated for multiple Hexagon architectures); pass
+// -PqnnStubVersion=<vNN>[;<vNN>...] to gradlew to override.
+val qnnStubVersion = (project.findProperty("qnnStubVersion") as String?) ?: "v79;v81"
+val qnnStubVersions = qnnStubVersion.split(";").map { it.trim() }.filter { it.isNotEmpty() }
+
+// From app/build.gradle.kts (Android/app/), go up 2 levels to samples/genie/c++, then into
+// Service/build-android (build_android.bat lives in Service and resolves all its paths from
+// there, mirroring how build_linux.sh keeps its own build-linux output inside Service too).
+val buildOutputDir = file("../../Service/build-android/output/libs/arm64-v8a")
 
 val sourceFiles = listOf(
     "libJNIGenieAPIService.so",
     "libGenieAPIService.so",
+    // libappbuilder/libsamplerate are LOCAL_SHARED_LIBRARIES of the two modules above
+    // (see Service/scripts/Android.mk) and must ship alongside them or the dynamic
+    // linker refuses to load either .so at process start.
     "libappbuilder.so",
     "libsamplerate.so",
-    "libcurl.so",
     "libGenie.so",
     "libQnnHtp.so",
+    "libQnnSystem.so",
     "libQnnHtpNetRunExtensions.so",
-    "libQnnHtpPrepare.so",
-    "libQnnHtpV79.so",
-    "libQnnHtpV79Skel.so",
-    "libQnnHtpV79Stub.so",
-    "libQnnHtpV81.so",
-    "libQnnHtpV81Skel.so",
-    "libQnnHtpV81Stub.so",
-    "libQnnSystem.so"
-)
+    "libQnnHtpPrepare.so"
+) + qnnStubVersions.flatMap { ver ->
+    val tag = "V" + ver.removePrefix("v")
+    listOf(
+        "libQnnHtp${tag}Stub.so",
+        "libQnnHtp${tag}Skel.so",
+        "libqnnhtp${ver}.cat"
+    )
+}
 
 val libsDir = file("libs/arm64-v8a")
+
+// From app/build.gradle.kts (Android/app/), go up 3 levels to samples/genie, then into
+// python/models — the same config-template source Windows/Linux CMake copies at build time
+// (src/GenieAPIService/CMakeLists.txt: copy_directory ${CMAKE_SOURCE_DIR}/../../python/models
+// ${BUILD_PATH}/config). Mirrored here instead of committing a duplicate copy into assets/.
+val configTemplatesSourceDir = file("../../../python/models")
+val configTemplatesAssetsDir = file("src/main/assets/config")
 
 println("Build output directory: ${buildOutputDir.absolutePath}")
 println("Libs directory: ${libsDir.absolutePath}")
@@ -56,8 +73,19 @@ val copyHttpServiceTask = tasks.register<Copy>("copyHttpService") {
     }
 }
 
+val copyConfigTemplatesTask = tasks.register<Copy>("copyConfigTemplates") {
+    from(configTemplatesSourceDir)
+    into(configTemplatesAssetsDir)
+
+    doFirst {
+        if (!configTemplatesSourceDir.exists()) {
+            throw GradleException("Config templates source directory does not exist: ${configTemplatesSourceDir.absolutePath}")
+        }
+    }
+}
+
 tasks.preBuild {
-    dependsOn(copyHttpServiceTask)
+    dependsOn(copyHttpServiceTask, copyConfigTemplatesTask)
 }
 
 plugins {
@@ -131,6 +159,7 @@ android {
 
     buildFeatures {
         viewBinding = true
+        buildConfig = true
     }
 
     packaging {

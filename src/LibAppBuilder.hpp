@@ -56,7 +56,7 @@ class LIBAPPBUILDER_API LibAppBuilder
 public:
     bool ModelInitialize(const std::string& model_name, const std::string& model_path,
                                const std::string& backend_lib_path, const std::string& system_lib_path,
-                               bool async = false, const std::string& input_data_type="float", const std::string& output_data_type="float", uint32_t deviceID=0, std::string coreIdsStr="");
+                               bool async = false, const std::string& input_data_type="float", const std::string& output_data_type="float", uint32_t deviceID=0, std::string coreIdsStr="", const std::vector<std::string>& enable_graphs={});
     bool ModelInitialize(const std::string& model_name, const std::string& proc_name, const std::string& model_path,
                                const std::string& backend_lib_path, const std::string& system_lib_path,
                                bool async = false, const std::string& input_data_type="float", const std::string& output_data_type="float", uint32_t deviceID=0, std::string coreIdsStr="");
@@ -64,7 +64,7 @@ public:
     bool ModelInitialize(const std::string& model_name, const std::string& model_path,
                          const std::string& backend_lib_path, const std::string& system_lib_path,
                          std::vector<LoraAdapter>& lora_adapters,
-                         bool async = false, const std::string& input_data_type="float", const std::string& output_data_type="float", uint32_t deviceID=0, std::string coreIdsStr="");
+                         bool async = false, const std::string& input_data_type="float", const std::string& output_data_type="float", uint32_t deviceID=0, std::string coreIdsStr="", const std::vector<std::string>& enable_graphs={});
 
     bool ModelInference(std::string model_name, std::vector<uint8_t*>& inputBuffers, 
                         std::vector<uint8_t*>& outputBuffers, std::vector<size_t>& outputSize,
@@ -96,13 +96,13 @@ public:
     bool CreateShareMemory(std::string share_memory_name, size_t share_memory_size);
     bool DeleteShareMemory(std::string share_memory_name);
 
-    std::vector<std::vector<size_t>> getInputShapes(std::string model_name);
-    std::vector<std::string> getInputDataType(std::string model_name);
-    std::vector<std::string> getOutputDataType(std::string model_name);
-    std::vector<std::vector<size_t>> getOutputShapes(std::string model_name);
-    std::string getGraphName(std::string model_name);
-    std::vector<std::string> getInputName(std::string model_name);
-    std::vector<std::string> getOutputName(std::string model_name);
+    std::vector<std::vector<size_t>> getInputShapes(std::string model_name, size_t graphIdx = 0);
+    std::vector<std::string> getInputDataType(std::string model_name, size_t graphIdx = 0);
+    std::vector<std::string> getOutputDataType(std::string model_name, size_t graphIdx = 0);
+    std::vector<std::vector<size_t>> getOutputShapes(std::string model_name, size_t graphIdx = 0);
+    std::string getGraphName(std::string model_name, size_t graphIdx = 0);
+    std::vector<std::string> getInputName(std::string model_name, size_t graphIdx = 0);
+    std::vector<std::string> getOutputName(std::string model_name, size_t graphIdx = 0);
 
     std::vector<std::vector<size_t>> getInputShapes(std::string model_name, std::string proc_name);
     std::vector<std::string> getInputDataType(std::string model_name, std::string proc_name);
@@ -126,6 +126,22 @@ public:
     std::vector<std::string> m_outputName;
 };
 
+/////////////////////////////////////////////////////////////////////////////
+/// Process-exit safety: drain all QNN engines before DLL/CRT teardown.
+/// A shutdown requested by a thread inside a guarded operation returns
+/// InActiveOperation rather than waiting for itself.
+/////////////////////////////////////////////////////////////////////////////
+enum class ShutdownAllModelsStatus {
+    Completed,
+    InActiveOperation,
+    Failed,
+};
+
+/// Initialize process-lifetime lifecycle stores during normal startup. This
+/// must run before any atexit or shutdown callback can execute.
+LIBAPPBUILDER_API void InitializeRuntimeLifecycleStores();
+
+extern "C" LIBAPPBUILDER_API ShutdownAllModelsStatus ShutdownAllModels() noexcept;
 
 /////////////////////////////////////////////////////////////////////////////
 /// Class TimerHelper declaration.

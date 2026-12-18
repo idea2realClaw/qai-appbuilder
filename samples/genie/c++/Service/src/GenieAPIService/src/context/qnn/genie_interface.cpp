@@ -1,4 +1,4 @@
-//==============================================================================
+﻿//==============================================================================
 //
 // Copyright (c) 2025, Qualcomm Innovation Center, Inc. All rights reserved.
 //
@@ -8,11 +8,12 @@
 
 #include "genie.h"
 #include "genie_interface.h"
+#include <cstdio>
 
 template<>
-void IEmbedding::TokenToEmbedCallback<float, float>(const int32_t token,
+void IEmbedding::TokenToEmbedCallback<float, float>(int32_t token,
                                                     void *embedding,
-                                                    const uint32_t embeddingSize,
+                                                    uint32_t embeddingSize,
                                                     const void *userData);
 
 #include "log.h"
@@ -23,18 +24,17 @@ void IEmbedding::TokenToEmbedCallback<float, float>(const int32_t token,
 #include "phi4mm/phi4mm.h"
 #include "qwen2_5/qwen_2_5.h"
 #include "qwen2_5_omini/qwen_2_5_omini.h"
+#include "qwen3_vl/qwen_3_vl.h"
 
 IEmbedding::IEmbedding(GenieContext *context) :
         QInterface(context),
-        qnn_embedding_info_{context->model_config_.get_qnn_embedding()} {}
+        qnn_embedding_info_{context->model_config_.i_model_config_.get_qnn_embedding()} {}
 
-void QInterface::OutPutText(ModelInput &model_input)
+void QInterface::OutPutText(ModelInput &model_input, const char *query_type_label)
 {
-#ifdef GENIE_BUILDER_DEBUG
-    My_Log{} << "\n[Prompt]:\n"
+    My_Log{} << "\n[Prompt] [" << query_type_label << "][" << context_->get_model_name() << "]:\n"
              << model_input.text_ << "\n------------\n\n"
-             << "[Response]:\n";
-#endif
+             << "[Response] [" << query_type_label << "][" << context_->get_model_name() << "]:\n";
 }
 
 void QInterfaceImpl::QInterface::GenieCallBack(const char *response,
@@ -54,17 +54,24 @@ void QInterfaceImpl::QInterface::GenieCallBack(const char *response,
     context->m_stream_answer += response;
     context->m_stream_cond.notify_one();  // Notify waiting thread that new data is available
     self->cur_length_ += context->TokenLength(response);
+
     if (self->cur_length_ >= self->kContextSize_)
     {
-        My_Log{My_Log::Level::kError} << "g_CurLength: " << self->cur_length_ << "is over and will stop self"
-                                      << std::endl;
+        // 我们自己按分词估算主动喊停(区别于 genie.cpp 里 SDK 自己报告
+        // GENIE_STATUS_WARNING_CONTEXT_EXCEEDED 的那一条 [MODEL_DEFECT] 日志:
+        // 那条是 SDK 内部真实上下文耗尽,这一条是我们自己的估算提前达到上限)。
+        // 同样以 error 级别打一条带 [MODEL_DEFECT] 标记、reason 字段不同的日志,
+        // 供 test_service.py 侧区分识别、归类为模型缺陷诊断信息。
+        My_Log{My_Log::Level::kError} << "[MODEL_DEFECT] reason=self_estimated_limit_exceeded token_size="
+                                      << self->cur_length_ << " is over and will stop self" << std::endl;
+        context->stopped_by_output_limit_ = true;
         context->Stop();
     }
 }
 
 IEmbedding *IEmbedding::CreateInterface(GenieContext *context)
 {
-    switch (int(context->model_config_.get_qnn_embedding().embedding_type_))
+    switch (int(context->model_config_.i_model_config_.get_qnn_embedding().embedding_type_))
     {
         case QNNEmbeddingType::PHI4MM:
             return new PHI4Embedding(context);
@@ -72,33 +79,35 @@ IEmbedding *IEmbedding::CreateInterface(GenieContext *context)
             return new Qwen2_5(context);
         case QNNEmbeddingType::QWEN2_5_OMINI:
             return new Qwen2_5OMINI(context);
+        case QNNEmbeddingType::QWEN3_VL:
+            return new Qwen3VL(context);
     }
     return nullptr;
 }
 
 bool IEmbedding::set_content(ModelInput &model_input)
 {
+    My_Log{} << model_input.image_.empty() << " " << model_input.audio_.empty() << "\n";
     auto model_type = qnn_embedding_info_.model_types_;
     if (model_input.image_.empty() && model_input.audio_.empty())
     {
         if (model_type & ModelType::Text)
         {
-            OutPutText(model_input);
+            OutPutText(model_input, context_->get_query_type_label(model_input));
             this->BuildTextEmbedding(model_input.text_)
                 .MergeEmbedding();
             goto ahead;
         }
         else
         {
-            throw ReportError{"not supprot text mode\n"};
+            throw ReportError{"not support text mode\n"};
         }
     }
-
     if (!model_input.image_.empty())
     {
         if (!(model_type & ModelType::Vision))
         {
-            throw ReportError{"not supprot vision mode\n"};
+            throw ReportError{"not support vision mode\n"};
         }
     }
 
@@ -106,7 +115,7 @@ bool IEmbedding::set_content(ModelInput &model_input)
     {
         if (!(model_type & ModelType::Audio))
         {
-            throw ReportError{"not supprot audio mode\n"};
+            throw ReportError{"not support audio mode\n"};
         }
     }
     try
@@ -182,14 +191,13 @@ void IEmbedding::TokenToEmbedCallback(const int32_t token,
 
 Genie_Status_t QInterfaceImpl::IEmbedding::GenieDialogQueryImpl()
 {
-    auto rs = GenieDialog_embeddingQuery(context_->m_DialogHandle,
-                                         input_data_,
-                                         input_len_,
-                                         GENIE_DIALOG_SENTENCE_COMPLETE,
-                                         token_to_embed_callback_fn_,
-                                         GenieCallBack,
-                                         this);
-    return rs;
+    return GenieDialog_embeddingQuery(context_->m_DialogHandle,
+                                      input_data_,
+                                      input_len_,
+                                      GENIE_DIALOG_SENTENCE_COMPLETE,
+                                      token_to_embed_callback_fn_,
+                                      GenieCallBack,
+                                      this);
 }
 
 std::string QInterfaceImpl::IEmbedding::GeneratePaddingPrompt(const std::string &bos,
@@ -249,14 +257,52 @@ IEmbedding &IEmbedding::BuildInferredBuffer(const QNNEmbedding::InferResource *i
     return *this;
 }
 
+IEmbedding &IEmbedding::BuildInferredBuffer(const QNNEmbedding::InferResource *infer_resource,
+                                            std::vector<std::vector<uint8_t *>> &input_buffers,
+                                            std::vector<std::vector<uint8_t>> &inferred_buffers,
+                                            std::vector<std::vector<uint8_t>> &extra_outputs)
+{
+    static std::string perfProfile = "burst";
+    auto app_builder = infer_resource->app_builder_;
+    std::vector<uint8_t *> outputBuffers;
+    std::vector<size_t> outputSize;
+
+    inferred_buffers.resize(input_buffers.size());
+    extra_outputs.clear();
+    for (auto i = 0; i < input_buffers.size(); ++i)
+    {
+        if (!app_builder->ModelInference(infer_resource->tag_,
+                                         input_buffers[i],
+                                         outputBuffers,
+                                         outputSize,
+                                         perfProfile))
+        {
+            throw std::runtime_error("call model inference failed");
+        }
+        inferred_buffers[i].assign(outputBuffers.at(0), outputBuffers.at(0) + outputSize.at(0));
+        for (size_t k = 1; k < outputBuffers.size(); ++k)
+        {
+            extra_outputs.emplace_back(outputBuffers[k], outputBuffers[k] + outputSize[k]);
+        }
+        for (auto *buf : outputBuffers)
+        {
+            free(buf);
+        }
+        outputSize.clear();
+        outputBuffers.clear();
+    }
+    return *this;
+}
+
 std::string QInterfaceImpl::IEmbedding::BuildPrompt(const std::string &system,
                                                     const std::string &user,
                                                     const std::string &padded_prompt)
 {
+    auto needed = std::snprintf(nullptr, 0, kPromptTemplate.c_str(), system.c_str(), user.c_str(), padded_prompt.c_str());
     std::string completed_prompt;
-    completed_prompt.reserve(kPromptTemplate.size() + padded_prompt.size() + system.size() + user.size() + 1);
-    completed_prompt[completed_prompt.size()] = '\0';
-    sprintf(completed_prompt.data(), kPromptTemplate.data(), system.c_str(), user.c_str(), padded_prompt.data());
+    completed_prompt.resize(needed + 1);
+    std::snprintf(completed_prompt.data(), completed_prompt.size(), kPromptTemplate.c_str(), system.c_str(), user.c_str(), padded_prompt.c_str());
+    completed_prompt.resize(needed);
     My_Log(completed_prompt.c_str(), My_Log::Level::kInfo);
     return completed_prompt;
 }

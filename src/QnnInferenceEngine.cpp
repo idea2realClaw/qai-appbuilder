@@ -54,130 +54,144 @@ uint32_t getPowerConfigId() {
   return 1;
 }
 
-bool disableDcvs(QnnHtpDevice_PerfInfrastructure_t perfInfra) {
-  QnnHtpPerfInfrastructure_PowerConfig_t powerConfig;
-  memset(&powerConfig, 0, sizeof(powerConfig));
-  powerConfig.option                     = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
-  powerConfig.dcvsV3Config.dcvsEnable    = 0;  // FALSE
-  powerConfig.dcvsV3Config.setDcvsEnable = 1;
-  powerConfig.dcvsV3Config.powerMode     = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN;
-  powerConfig.dcvsV3Config.contextId     = getPowerConfigId();
-
-  const QnnHtpPerfInfrastructure_PowerConfig_t *powerConfigs[] = {&powerConfig, NULL};
-
-  if (QNN_SUCCESS != perfInfra.setPowerConfig(getPowerConfigId(), powerConfigs)) {
-    QNN_ERROR("Failure in setPowerConfig() from disableDcvs");
-    return false;
-  }
-  return true;
+std::vector<uint32_t> getAllPowerConfigIds() {
+  return {sg_powerConfigIds.begin(), sg_powerConfigIds.end()};
 }
 
-bool enableDcvs(QnnHtpDevice_PerfInfrastructure_t perfInfra) {
-  QnnHtpPerfInfrastructure_PowerConfig_t powerConfig;
-  memset(&powerConfig, 0, sizeof(powerConfig));
-  powerConfig.option                     = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
-  powerConfig.dcvsV3Config.dcvsEnable    = 1;
-  powerConfig.dcvsV3Config.setDcvsEnable = 1;
-  powerConfig.dcvsV3Config.powerMode     = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN;
-  powerConfig.dcvsV3Config.contextId     = getPowerConfigId();
 
-  const QnnHtpPerfInfrastructure_PowerConfig_t *powerConfigs[] = {&powerConfig, NULL};
-
-  if (QNN_SUCCESS != perfInfra.setPowerConfig(getPowerConfigId(), powerConfigs)) {
-    QNN_ERROR("Failure in setPowerConfig() from disableDcvs");
-    return false;
-  }
-  return true;
-}
-
-bool boostPerformance(QnnHtpDevice_PerfInfrastructure_t perfInfra, std::string perfProfile) {
-    // Initialize the power config and select the voltage corner values for the performance setting.
+bool disableDcvs(QnnHtpDevice_PerfInfrastructure_t perfInfra, const std::vector<uint32_t>& contextIds) {
+  bool ok = true;
+  for (uint32_t cid : contextIds) {
     QnnHtpPerfInfrastructure_PowerConfig_t powerConfig;
     memset(&powerConfig, 0, sizeof(powerConfig));
+    powerConfig.option                     = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
+    powerConfig.dcvsV3Config.dcvsEnable    = 0;  // FALSE
+    powerConfig.dcvsV3Config.setDcvsEnable = 1;
+    powerConfig.dcvsV3Config.powerMode     = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN;
+    powerConfig.dcvsV3Config.contextId     = cid;
 
+    const QnnHtpPerfInfrastructure_PowerConfig_t *powerConfigs[] = {&powerConfig, NULL};
+    if (QNN_SUCCESS != perfInfra.setPowerConfig(cid, powerConfigs)) {
+      QNN_ERROR("Failure in setPowerConfig() from disableDcvs, contextId=%u", cid);
+      ok = false;
+    }
+  }
+  return ok;
+}
+
+bool enableDcvs(QnnHtpDevice_PerfInfrastructure_t perfInfra, const std::vector<uint32_t>& contextIds) {
+  bool ok = true;
+  for (uint32_t cid : contextIds) {
+    QnnHtpPerfInfrastructure_PowerConfig_t powerConfig;
+    memset(&powerConfig, 0, sizeof(powerConfig));
+    powerConfig.option                     = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
+    powerConfig.dcvsV3Config.dcvsEnable    = 1;
+    powerConfig.dcvsV3Config.setDcvsEnable = 1;
+    powerConfig.dcvsV3Config.powerMode     = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN;
+    powerConfig.dcvsV3Config.contextId     = cid;
+
+    const QnnHtpPerfInfrastructure_PowerConfig_t *powerConfigs[] = {&powerConfig, NULL};
+    if (QNN_SUCCESS != perfInfra.setPowerConfig(cid, powerConfigs)) {
+      QNN_ERROR("Failure in setPowerConfig() from enableDcvs, contextId=%u", cid);
+      ok = false;
+    }
+  }
+  return ok;
+}
+
+bool boostPerformance(QnnHtpDevice_PerfInfrastructure_t perfInfra, std::string perfProfile,
+                       const std::vector<uint32_t>& contextIds) {
     QNN_INF("PERF::boostPerformance");
 
-    powerConfig.option                     = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
-    powerConfig.dcvsV3Config.dcvsEnable    = 0;
-    powerConfig.dcvsV3Config.setDcvsEnable = 1;
-    powerConfig.dcvsV3Config.contextId     = getPowerConfigId();
-  
-    // refer QnnHtpPerfInfrastructure.h
-    powerConfig.dcvsV3Config.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
-    powerConfig.dcvsV3Config.setSleepLatency = 1;
-    powerConfig.dcvsV3Config.setBusParams    = 1;
-    powerConfig.dcvsV3Config.setCoreParams   = 1;
-    powerConfig.dcvsV3Config.sleepDisable    = 0;
-    powerConfig.dcvsV3Config.setSleepDisable = 0;
+    for (uint32_t cid : contextIds) {
+      // Initialize the power config and select the voltage corner values for the performance setting.
+      QnnHtpPerfInfrastructure_PowerConfig_t powerConfig;
+      memset(&powerConfig, 0, sizeof(powerConfig));
 
-    if (perfProfile == "burst") {
-        QNN_DEBUG("boostPerformance::perfProfile=burst");
-        powerConfig.dcvsV3Config.sleepLatency            = sg_lowerLatency; // set dsp sleep latency ranges 10-65535 micro sec, refer hexagon sdk;
-        powerConfig.dcvsV3Config.busVoltageCornerMin     = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-        powerConfig.dcvsV3Config.busVoltageCornerTarget  = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-        powerConfig.dcvsV3Config.busVoltageCornerMax     = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-        powerConfig.dcvsV3Config.coreVoltageCornerMin    = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-        powerConfig.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-        powerConfig.dcvsV3Config.coreVoltageCornerMax    = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-    }
-    else if(perfProfile == "high_performance") {
-        QNN_DEBUG("boostPerformance::perfProfile=high_performance");
-        powerConfig.dcvsV3Config.sleepLatency            = sg_lowLatency;
-        powerConfig.dcvsV3Config.busVoltageCornerMin     = DCVS_VOLTAGE_VCORNER_TURBO;
-        powerConfig.dcvsV3Config.busVoltageCornerTarget  = DCVS_VOLTAGE_VCORNER_TURBO;
-        powerConfig.dcvsV3Config.busVoltageCornerMax     = DCVS_VOLTAGE_VCORNER_TURBO;
-        powerConfig.dcvsV3Config.coreVoltageCornerMin    = DCVS_VOLTAGE_VCORNER_TURBO;
-        powerConfig.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_TURBO;
-        powerConfig.dcvsV3Config.coreVoltageCornerMax    = DCVS_VOLTAGE_VCORNER_TURBO;
-    }
-    else {
-        QNN_ERROR("Invalid performance profile %s to set power configs", perfProfile.c_str());
-        return false;
-    }
-    
-    // Set power config with different performance parameters
-    const QnnHtpPerfInfrastructure_PowerConfig_t* powerConfigs[] = { &powerConfig, NULL };
-    if (QNN_SUCCESS != perfInfra.setPowerConfig(getPowerConfigId(), powerConfigs)) {
-        QNN_ERROR("Failure in setPowerConfig() from boostPerformance");
-        return false;
+      powerConfig.option                     = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
+      powerConfig.dcvsV3Config.dcvsEnable    = 0;
+      powerConfig.dcvsV3Config.setDcvsEnable = 1;
+      powerConfig.dcvsV3Config.contextId     = cid;
+
+      // refer QnnHtpPerfInfrastructure.h
+      powerConfig.dcvsV3Config.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
+      powerConfig.dcvsV3Config.setSleepLatency = 1;
+      powerConfig.dcvsV3Config.setBusParams    = 1;
+      powerConfig.dcvsV3Config.setCoreParams   = 1;
+      powerConfig.dcvsV3Config.sleepDisable    = 0;
+      powerConfig.dcvsV3Config.setSleepDisable = 0;
+
+      if (perfProfile == "burst") {
+          QNN_DEBUG("boostPerformance::perfProfile=burst, contextId=%u", cid);
+          powerConfig.dcvsV3Config.sleepLatency            = sg_lowerLatency; // set dsp sleep latency ranges 10-65535 micro sec, refer hexagon sdk;
+          powerConfig.dcvsV3Config.busVoltageCornerMin     = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+          powerConfig.dcvsV3Config.busVoltageCornerTarget  = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+          powerConfig.dcvsV3Config.busVoltageCornerMax     = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+          powerConfig.dcvsV3Config.coreVoltageCornerMin    = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+          powerConfig.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+          powerConfig.dcvsV3Config.coreVoltageCornerMax    = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+      }
+      else if(perfProfile == "high_performance") {
+          QNN_DEBUG("boostPerformance::perfProfile=high_performance, contextId=%u", cid);
+          powerConfig.dcvsV3Config.sleepLatency            = sg_lowLatency;
+          powerConfig.dcvsV3Config.busVoltageCornerMin     = DCVS_VOLTAGE_VCORNER_TURBO;
+          powerConfig.dcvsV3Config.busVoltageCornerTarget  = DCVS_VOLTAGE_VCORNER_TURBO;
+          powerConfig.dcvsV3Config.busVoltageCornerMax     = DCVS_VOLTAGE_VCORNER_TURBO;
+          powerConfig.dcvsV3Config.coreVoltageCornerMin    = DCVS_VOLTAGE_VCORNER_TURBO;
+          powerConfig.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_TURBO;
+          powerConfig.dcvsV3Config.coreVoltageCornerMax    = DCVS_VOLTAGE_VCORNER_TURBO;
+      }
+      else {
+          QNN_ERROR("Invalid performance profile %s to set power configs", perfProfile.c_str());
+          return false;
+      }
+
+      // Set power config with different performance parameters
+      const QnnHtpPerfInfrastructure_PowerConfig_t* powerConfigs[] = { &powerConfig, NULL };
+      if (QNN_SUCCESS != perfInfra.setPowerConfig(cid, powerConfigs)) {
+          QNN_ERROR("Failure in setPowerConfig() from boostPerformance, contextId=%u", cid);
+          return false;
+      }
     }
 
-    return disableDcvs(perfInfra);
+    return disableDcvs(perfInfra, contextIds);
 }
 
-bool resetPerformance(QnnHtpDevice_PerfInfrastructure_t perfInfra) {
-    // Initialize the power config and select the voltage corner values for the performance setting.
-    QnnHtpPerfInfrastructure_PowerConfig_t powerConfig;
-    memset(&powerConfig, 0, sizeof(powerConfig));
-
+bool resetPerformance(QnnHtpDevice_PerfInfrastructure_t perfInfra, const std::vector<uint32_t>& contextIds) {
     QNN_INF("PERF::resetPerformance");
 
-    powerConfig.option                       = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
-    powerConfig.dcvsV3Config.dcvsEnable      = 1;
-    powerConfig.dcvsV3Config.setDcvsEnable   = 1;
-    powerConfig.dcvsV3Config.contextId       = getPowerConfigId();
-    powerConfig.dcvsV3Config.sleepLatency    = sg_highLatency;
-    powerConfig.dcvsV3Config.setSleepLatency = 1;
-    powerConfig.dcvsV3Config.sleepDisable    = 0;
-    powerConfig.dcvsV3Config.setSleepDisable = 0;
-    powerConfig.dcvsV3Config.powerMode       = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE;
-    powerConfig.dcvsV3Config.busVoltageCornerMin     = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
-    powerConfig.dcvsV3Config.busVoltageCornerTarget  = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
-    powerConfig.dcvsV3Config.busVoltageCornerMax     = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
-    powerConfig.dcvsV3Config.setBusParams            = 1;
-    powerConfig.dcvsV3Config.coreVoltageCornerMin    = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
-    powerConfig.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
-    powerConfig.dcvsV3Config.coreVoltageCornerMax    = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
-    powerConfig.dcvsV3Config.setCoreParams           = 1;
+    for (uint32_t cid : contextIds) {
+      // Initialize the power config and select the voltage corner values for the performance setting.
+      QnnHtpPerfInfrastructure_PowerConfig_t powerConfig;
+      memset(&powerConfig, 0, sizeof(powerConfig));
 
-    // Set power config with different performance parameters
-    const QnnHtpPerfInfrastructure_PowerConfig_t* powerConfigs[] = { &powerConfig, NULL };
-    if (QNN_SUCCESS != perfInfra.setPowerConfig(getPowerConfigId(), powerConfigs)) {
-        QNN_ERROR("Failure in setPowerConfig() from resetPerformance");
-        return false;
+      powerConfig.option                       = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
+      powerConfig.dcvsV3Config.dcvsEnable      = 1;
+      powerConfig.dcvsV3Config.setDcvsEnable   = 1;
+      powerConfig.dcvsV3Config.contextId       = cid;
+      powerConfig.dcvsV3Config.sleepLatency    = sg_highLatency;
+      powerConfig.dcvsV3Config.setSleepLatency = 1;
+      powerConfig.dcvsV3Config.sleepDisable    = 0;
+      powerConfig.dcvsV3Config.setSleepDisable = 0;
+      powerConfig.dcvsV3Config.powerMode       = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE;
+      powerConfig.dcvsV3Config.busVoltageCornerMin     = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
+      powerConfig.dcvsV3Config.busVoltageCornerTarget  = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
+      powerConfig.dcvsV3Config.busVoltageCornerMax     = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
+      powerConfig.dcvsV3Config.setBusParams            = 1;
+      powerConfig.dcvsV3Config.coreVoltageCornerMin    = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
+      powerConfig.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
+      powerConfig.dcvsV3Config.coreVoltageCornerMax    = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
+      powerConfig.dcvsV3Config.setCoreParams           = 1;
+
+      // Set power config with different performance parameters
+      const QnnHtpPerfInfrastructure_PowerConfig_t* powerConfigs[] = { &powerConfig, NULL };
+      if (QNN_SUCCESS != perfInfra.setPowerConfig(cid, powerConfigs)) {
+          QNN_ERROR("Failure in setPowerConfig() from resetPerformance, contextId=%u", cid);
+          return false;
+      }
     }
 
-    return enableDcvs(perfInfra);
+    return enableDcvs(perfInfra, contextIds);
 }
 
 
@@ -232,46 +246,118 @@ qnn_app::QnnInferenceEngine::QnnInferenceEngine(QnnFunctionPointers qnnFunctionP
       QNN_DEBUG("Run model on HTP.");
   }
 
+#ifdef __linux__
+  m_creatorPid = getpid();
+#endif
+
   return;
 }
 
-qnn_app::QnnInferenceEngine::~QnnInferenceEngine() {
-  // Free DLC resources using utility function
-  dlc_utils::freeDlcResources(m_qnnFunctionPointers.qnnSystemInterfaceHandle,
-                              m_dlcHandle,
-                              m_dlcLogHandle);
-  // Free Profiling object if it was created
-  if (nullptr != m_profileBackendHandle) {
-    QNN_DEBUG("Freeing backend profile object.");
-    if (QNN_PROFILE_NO_ERROR !=
-        m_qnnFunctionPointers.qnnInterface.profileFree(m_profileBackendHandle)) {
-      QNN_ERROR("Could not free backend profile handle.");
-    }
+// ---------------------------------------------------------------------------
+// Unified, idempotent teardown — the SINGLE code path for releasing all QNN
+// resources.  Both explicit ModelDestroyEx() and the destructor call this.
+// ---------------------------------------------------------------------------
+qnn_app::StatusCode qnn_app::QnnInferenceEngine::shutdown() noexcept {
+  bool expected = false;
+  if (!m_shutdownStarted.compare_exchange_strong(
+          expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    std::unique_lock<std::mutex> lock(m_shutdownMutex);
+    m_shutdownCv.wait(lock, [this] { return m_shutdownComplete; });
+    return m_shutdownResult.load(std::memory_order_acquire);
   }
-  // Free context if not already done
-  if (m_isContextCreated) {
-    QNN_DEBUG("Freeing context");
-    if (QNN_CONTEXT_NO_ERROR !=
-        m_qnnFunctionPointers.qnnInterface.contextFree(m_context, nullptr)) {
-      QNN_ERROR("Could not free context");
+
+  StatusCode result = StatusCode::SUCCESS;
+  const auto complete = [this, &result]() noexcept {
+    m_shutdownResult.store(result, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(m_shutdownMutex);
+      m_shutdownComplete = true;
     }
-  }
-  m_isContextCreated = false;
-  // Terminate backend
-  if (m_isBackendInitialized && nullptr != m_qnnFunctionPointers.qnnInterface.backendFree) {
-    QNN_DEBUG("Freeing backend");
-    if (QNN_BACKEND_NO_ERROR != m_qnnFunctionPointers.qnnInterface.backendFree(m_backendHandle)) {
-      QNN_ERROR("Could not free backend");
+    m_shutdownCv.notify_all();
+    return result;
+  };
+
+#ifdef __linux__
+  // Inherited from a forked parent: never call QNN teardown in the child.
+  if (m_creatorPid > 0 && getpid() != m_creatorPid) return complete();
+#endif
+
+  auto step = [&result](auto&& fn) noexcept {
+    try {
+      if (fn() != StatusCode::SUCCESS) result = StatusCode::FAILURE;
+    } catch (...) {
+      result = StatusCode::FAILURE;
     }
+  };
+
+  step([this] { return tearDownInputAndOutputTensors(); });
+  step([this] { return destroyPerformance(); });
+  step([this] { return freeGraphs(); });
+
+  if (m_isContextCreated || m_context != nullptr) {
+    step([this] { return freeContext(); });
+    m_context = nullptr;
+    m_isContextCreated = false;
   }
-  m_isBackendInitialized = false;
-  // Terminate logging in the backend
-  if (nullptr != m_qnnFunctionPointers.qnnInterface.logFree && nullptr != m_logHandle) {
-    if (QNN_SUCCESS != m_qnnFunctionPointers.qnnInterface.logFree(m_logHandle)) {
-      QNN_WARN("Unable to terminate logging in the backend.");
+
+  // ── 5. Device ──
+  // Preserve AISW-149462 behaviour: freeDevice() intentionally does not
+  // release the shared device handle. Device ownership/refcount policy is
+  // independent of this exit-crash fix.
+  step([this] { return freeDevice(); });
+
+  // QAIRT 2.48: contextFree(context, profile) does not consume profile.
+  // Therefore it must precede profileFree(profile).
+  if (m_profileBackendHandle != nullptr) {
+    try {
+      if (m_qnnFunctionPointers.qnnInterface.profileFree == nullptr ||
+          m_qnnFunctionPointers.qnnInterface.profileFree(m_profileBackendHandle) != QNN_PROFILE_NO_ERROR) {
+        result = StatusCode::FAILURE;
+      }
+    } catch (...) {
+      result = StatusCode::FAILURE;
     }
+    m_profileBackendHandle = nullptr;
   }
-  return;
+
+  if (m_isBackendInitialized || m_backendHandle != nullptr) {
+    try {
+      if (m_qnnFunctionPointers.qnnInterface.backendFree == nullptr ||
+          m_qnnFunctionPointers.qnnInterface.backendFree(m_backendHandle) != QNN_BACKEND_NO_ERROR) {
+        result = StatusCode::FAILURE;
+      }
+    } catch (...) {
+      result = StatusCode::FAILURE;
+    }
+    m_backendHandle = nullptr;
+    m_isBackendInitialized = false;
+  }
+
+  if (m_logHandle != nullptr) {
+    try {
+      if (m_qnnFunctionPointers.qnnInterface.logFree == nullptr ||
+          m_qnnFunctionPointers.qnnInterface.logFree(m_logHandle) != QNN_SUCCESS) {
+        result = StatusCode::FAILURE;
+      }
+    } catch (...) {
+      result = StatusCode::FAILURE;
+    }
+    m_logHandle = nullptr;
+  }
+
+  try {
+    dlc_utils::freeDlcResources(m_qnnFunctionPointers.qnnSystemInterfaceHandle,
+                                m_dlcHandle, m_dlcLogHandle);
+  } catch (...) {
+    result = StatusCode::FAILURE;
+  }
+  m_dlcHandle = nullptr;
+  m_dlcLogHandle = nullptr;
+  return complete();
+}
+
+qnn_app::QnnInferenceEngine::~QnnInferenceEngine() noexcept {
+  (void)shutdown();
 }
 
 std::string qnn_app::QnnInferenceEngine::getBackendBuildId() {
@@ -428,7 +514,12 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::createContext() {
 
 // Free context after done.
 qnn_app::StatusCode qnn_app::QnnInferenceEngine::freeContext() {
-  // clear graph info first
+  // clear graph info first.  NOTE: shutdown() (the only current caller)
+  // always runs freeGraphs() before freeContext(), which already frees
+  // m_graphsInfo and sets it to nullptr — so this block is a no-op in that
+  // path. Kept for safety if freeContext() is ever called independently
+  // of the unified shutdown() sequence; do not remove without confirming
+  // no caller still relies on it to free un-freed graph info.
   if (m_graphsInfo) {
     for (uint32_t gIdx = 0; gIdx < m_graphsCount; gIdx++) {
       if (m_graphsInfo[gIdx]) {
@@ -446,6 +537,10 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::freeContext() {
   }
   free(m_graphsInfo);
   m_graphsInfo = nullptr;
+  m_contextConfig = nullptr;
+  m_contextConfigPtrs.clear();
+  m_enabledGraphCstr.clear();
+  m_enabledGraphIndex.clear();
 
   if (QNN_CONTEXT_NO_ERROR !=
       m_qnnFunctionPointers.qnnInterface.contextFree(m_context, m_profileBackendHandle)) {
@@ -742,7 +837,7 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::initializeProfileConfigOption(
     ProfilingOption profilingOption,
     Qnn_ProfileHandle_t profileHandle) {
     QNN_FUNCTION_ENTRY_LOG;
-    qnn_app::StatusCode returnStatus;
+    qnn_app::StatusCode returnStatus = qnn_app::StatusCode::FAILURE;
     QnnProfile_Config_t optraceConfig = QNN_PROFILE_CONFIG_INIT;
     if (profilingOption == qnn_app::ProfilingOption::OPTRACE) {
         optraceConfig.option = QNN_PROFILE_CONFIG_OPTION_ENABLE_OPTRACE;
@@ -775,7 +870,9 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::terminateProfileHandle(
     if (nullptr != profileHandle && nullptr != qnnInterfaceHandle->profileFree) {
         QNN_DEBUG("Freeing backend profile object.");
         auto result = qnnInterfaceHandle->profileFree(profileHandle);
-        QNN_ERROR("Could not free backend profile handle.");
+        if (QNN_PROFILE_NO_ERROR != result) {
+            QNN_ERROR("Could not free backend profile handle.");
+        }
         returnStatus = verifyFailReturnStatus(result);
     }
     QNN_FUNCTION_EXIT_LOG;
@@ -937,6 +1034,12 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::createFromBinary() {
   if (StatusCode::SUCCESS != addGraphsToContext(m_graphsInfo, m_graphsCount)) {
       QNN_ERROR("Unable to add the retrieved Graphs into ContextWrapper");
       returnStatus = StatusCode::FAILURE;
+  }
+
+  if (StatusCode::SUCCESS == returnStatus &&
+      StatusCode::SUCCESS != setupContextConfigs()) {
+    QNN_ERROR("Failed to set up context configs.");
+    returnStatus = StatusCode::FAILURE;
   }
 
   if (StatusCode::SUCCESS == returnStatus &&
@@ -1157,6 +1260,58 @@ uint64_t qnn_app::QnnInferenceEngine::getProfilingEvent(uint32_t eventType) {
   return 0;
 }
 
+qnn_app::StatusCode qnn_app::QnnInferenceEngine::setupContextConfigs() {
+  m_contextConfig = nullptr;
+  m_enabledGraphIndex.clear();
+  m_enabledGraphCstr.clear();
+  m_contextConfigPtrs.clear();
+
+  // enable all graphs
+  if (m_enabledGraphs.empty()) {
+    return StatusCode::SUCCESS;
+  }
+  // Set up enabled graphs config.
+  if (m_qnnFunctionPointers.qnnInterface.propertyHasCapability(
+          QNN_PROPERTY_CONTEXT_SUPPORT_CONFIG_ENABLE_GRAPHS) != QNN_PROPERTY_SUPPORTED) {
+    QNN_WARN("Backend does not support graph selection, Disabling this feature");
+    m_enabledGraphs.clear();
+    return StatusCode::SUCCESS;
+  }
+
+
+  // Keep track of which indices are enabled. (-1 means not enabled)
+  // Set enabled graphs to the corresponding index in the enabled graph arg so we know the
+  // corresponding input list.
+  m_enabledGraphIndex = std::vector<int>(m_graphsCount, -1);
+  m_enabledGraphCstr  = std::vector<const char*>(m_enabledGraphs.size() + 1, nullptr);
+  for (size_t enabledIter = 0; enabledIter < m_enabledGraphs.size(); ++enabledIter) {
+    // Check to make sure that the graph exists in the context.
+    bool found = false;
+    for (size_t graphNameIter = 0; graphNameIter < m_graphsCount; ++graphNameIter) {
+      if (nullptr != (*m_graphsInfo)[graphNameIter].graphName &&
+          m_enabledGraphs[enabledIter] == (*m_graphsInfo)[graphNameIter].graphName) {
+        m_enabledGraphCstr[enabledIter]    = (*m_graphsInfo)[graphNameIter].graphName;
+        m_enabledGraphIndex[graphNameIter] = enabledIter;
+        found                              = true;
+        break;
+      }
+    }
+    if (!found) {
+      QNN_ERROR("Enabled graph %s not found in context", m_enabledGraphs[enabledIter].c_str());
+      return StatusCode::FAILURE;
+    }
+  }
+  m_enabledGraphsCfg.option       = QnnContext_ConfigOption_t::QNN_CONTEXT_CONFIG_ENABLE_GRAPHS;
+  m_enabledGraphsCfg.enableGraphs = m_enabledGraphCstr.data();
+  m_contextConfigPtrs.push_back(&m_enabledGraphsCfg);
+  m_contextConfigPtrs.push_back(nullptr);   // QNN expects a null-terminated array
+  m_contextConfig = m_contextConfigPtrs.data();
+
+  QNN_INFO("Creating %d of %d graphs", (int)m_enabledGraphs.size(), (int)m_graphsCount);
+
+  return StatusCode::SUCCESS;
+}
+
 qnn_app::StatusCode qnn_app::QnnInferenceEngine::verifyFailReturnStatus(Qnn_ErrorHandle_t errCode) {
   auto returnStatus = qnn_app::StatusCode::FAILURE;
   switch (errCode) {
@@ -1349,7 +1504,6 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::createDevice() {
         auto qnnStatus =
           m_qnnFunctionPointers.qnnInterface.deviceCreate(m_logHandle, nullptr, &m_deviceHandle);
           if (QNN_SUCCESS != qnnStatus && QNN_DEVICE_ERROR_UNSUPPORTED_FEATURE != qnnStatus) {
-              // CPU backend may not support deviceCreate at all — treat as non-fatal and continue.
               QNN_WARN("CPU backend: deviceCreate returned error (0x%x), continuing without device handle", (unsigned int)qnnStatus);
               m_deviceHandle = nullptr;
           }
@@ -1403,12 +1557,20 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::createDevice() {
 
 qnn_app::StatusCode qnn_app::QnnInferenceEngine::freeDevice() {
   QNN_INFO("qnn_app::QnnInferenceEngine::freeDevice begin\n");
-  return StatusCode::SUCCESS; //AISW-149462
-
+  // INTENTIONAL — AISW-149462 resource-lifetime workaround.  The device
+  // handle is shared process-wide across model engines; releasing it from one
+  // engine's teardown can invalidate the handle while another engine still
+  // uses it, producing use-after-free/double-release failures.  Keep device
+  // ownership process-scoped and let process termination reclaim it.  The
+  // refcount/free implementation below is retained for diagnosis only and is
+  // deliberately unreachable.  Do not remove this early return or convert the
+  // handle to per-engine ownership without redesigning and validating the
+  // complete shared-device lifecycle across concurrent models.
+  return StatusCode::SUCCESS;
   const uint32_t deviceId = m_multiCoreDeviceConfig.deviceId;
   std::string devKey = makeDeviceKey(deviceId, m_multiCoreDeviceConfig.coreIdVec);
 
-  bool needRealFree = true; 
+  bool needRealFree = true;
   std::lock_guard<std::mutex> lk(devicesHandlesMutex);
   auto it = devicesHandles.find(devKey);
   auto rc = devicesRefCounts.find(devKey);
@@ -1418,7 +1580,7 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::freeDevice() {
       rc->second -= 1;
       QNN_INFO("Decreased refCount for key=%s (refCount=%u)\n",
                 devKey.c_str(), rc->second);
-      needRealFree = false; 
+      needRealFree = false;
     } else {
       rc->second = 0;
       devicesHandles.erase(it);
@@ -1437,6 +1599,7 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::freeDevice() {
     }
   }
   return StatusCode::SUCCESS;
+
 }
 
 // executeGraphs() that is currently used by qnn-sample-app's main.cpp.
@@ -1583,6 +1746,12 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::setupInputAndOutputTensors()
   auto returnStatus = qnn::tools::iotensor::StatusCode::SUCCESS;
 
   for (size_t graphIdx = 0; graphIdx < m_graphsCount; graphIdx++) {
+    // push nullptr so both tensors stay indexed by graphIdx
+    if(!m_enabledGraphIndex.empty() && m_enabledGraphIndex[graphIdx] < 0){
+      m_inputTensors.push_back(nullptr);
+      m_outputTensors.push_back(nullptr);
+      continue;
+    }
     auto& graphInfo = (*m_graphsInfo)[graphIdx];
     Qnn_Tensor_t* inputs  = nullptr;
     Qnn_Tensor_t* outputs = nullptr;
@@ -1603,21 +1772,38 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::setupInputAndOutputTensors()
 // improve performance.
 qnn_app::StatusCode qnn_app::QnnInferenceEngine::tearDownInputAndOutputTensors()
 {
-  auto returnStatus = qnn::tools::iotensor::StatusCode::SUCCESS;
+  // A partially initialized engine may have no graph metadata or fewer
+  // tensor slots than m_graphsCount. Teardown must be safe from every
+  // constructor/initialization failure point because shutdown() is also the
+  // destructor path.
+  if (m_graphsInfo == nullptr || *m_graphsInfo == nullptr) {
+    m_inputTensors.clear();
+    m_outputTensors.clear();
+    return StatusCode::SUCCESS;
+  }
 
-  for (size_t graphIdx = 0; graphIdx < m_graphsCount; graphIdx++) {
+  auto returnStatus = qnn::tools::iotensor::StatusCode::SUCCESS;
+  const size_t initializedGraphs = std::min(
+      static_cast<size_t>(m_graphsCount),
+      std::min(m_inputTensors.size(), m_outputTensors.size()));
+
+  for (size_t graphIdx = 0; graphIdx < initializedGraphs; graphIdx++) {
     auto& graphInfo = (*m_graphsInfo)[graphIdx];
     Qnn_Tensor_t* inputs  = m_inputTensors[graphIdx];
     Qnn_Tensor_t* outputs = m_outputTensors[graphIdx];
-    returnStatus = m_ioTensor.tearDownInputAndOutputTensors(inputs, outputs, graphInfo.numInputTensors, graphInfo.numOutputTensors);
-    m_inputTensors[graphIdx]  = nullptr;
-    m_outputTensors[graphIdx]  = nullptr;
+    if (inputs != nullptr || outputs != nullptr) {
+      returnStatus = m_ioTensor.tearDownInputAndOutputTensors(
+          inputs, outputs, graphInfo.numInputTensors, graphInfo.numOutputTensors);
+    }
+    m_inputTensors[graphIdx] = nullptr;
+    m_outputTensors[graphIdx] = nullptr;
     if (qnn::tools::iotensor::StatusCode::SUCCESS != returnStatus) {
       QNN_ERROR("Error in tear down Input and output Tensors for graphIdx: %d", graphIdx);
       break;
     }
   }
-
+  m_inputTensors.clear();
+  m_outputTensors.clear();
   return static_cast<qnn_app::StatusCode>(returnStatus);
 }
 
@@ -1650,117 +1836,185 @@ std::string dataTypeToString(Qnn_DataType_t dtype) {
     }
 }
 
-std::vector<std::vector<size_t>> qnn_app::QnnInferenceEngine::getInputShapes(){
-	if(m_inputShapes.empty()){
- 		size_t graphIdx = 0;
- 		auto graphInfo = (*m_graphsInfo)[graphIdx];
- 		Qnn_Tensor_t* inputs  = m_inputTensors[graphIdx];
-		for (size_t inputIdx = 0; inputIdx < graphInfo.numInputTensors; inputIdx++) {
-			if (QNN_TENSOR_GET_DIMENSIONS(inputs[inputIdx]) == nullptr || QNN_TENSOR_GET_RANK(inputs[inputIdx]) == 0) {
-				//printf("[ERROR] input tensor %zu has nullptr dimensions or rank == 0\n", inputIdx);
-				continue;
-			}
-			std::vector<size_t> dims;
-			m_ioTensor.fillDims(dims, QNN_TENSOR_GET_DIMENSIONS(inputs[inputIdx]), QNN_TENSOR_GET_RANK(inputs[inputIdx]));
-			m_inputShapes.push_back(dims);
-		}
-	}
-#ifdef DEBUG_INFERENCE
-  printf("[DEBUG]m_inputShapes:");
-  printArrayOfVector(m_inputShapes);
-#endif  
-  return m_inputShapes;
-}
+std::vector<std::vector<size_t>> qnn_app::QnnInferenceEngine::getInputShapes(size_t graphIdx){
+  if (nullptr == m_graphsInfo || graphIdx >= m_graphsCount) {
+    QNN_ERROR("getInputShapes: invalid graphIdx: %zu, graphsCount: %zu", graphIdx, m_graphsCount);
+    return {};
+  }
+  auto it = m_inputShapes.find(graphIdx);
+  if (it != m_inputShapes.end()) {
+    return it->second;
+  }
 
-std::string qnn_app::QnnInferenceEngine::getGraphName(){
-	if(m_graphName.empty()){
-		auto graphInfo = (*m_graphsInfo)[0/*graphIdx*/];
-		m_graphName  = graphInfo.graphName;
-	}
-    return m_graphName;
-}
-
-std::vector<std::string> qnn_app::QnnInferenceEngine::getInputName(){
-	if(m_inputName.empty()){
- 		size_t graphIdx = 0;
- 		auto graphInfo = (*m_graphsInfo)[graphIdx];
- 		Qnn_Tensor_t* inputs  = m_inputTensors[graphIdx];
- 		for (size_t inputIdx = 0; inputIdx < graphInfo.numInputTensors; inputIdx++) {
-			std::string inputName = QNN_TENSOR_GET_NAME(inputs[inputIdx]);
-			m_inputName.push_back(inputName);
-		}
+  auto graphInfo = (*m_graphsInfo)[graphIdx];
+  Qnn_Tensor_t* inputs = m_inputTensors[graphIdx];
+  if (nullptr == inputs) { return {}; }
+  std::vector<std::vector<size_t>> shapes;
+  for (size_t inputIdx = 0; inputIdx < graphInfo.numInputTensors; inputIdx++) {
+    if (QNN_TENSOR_GET_DIMENSIONS(inputs[inputIdx]) == nullptr ||
+        QNN_TENSOR_GET_RANK(inputs[inputIdx]) == 0) {
+        continue;
     }
-	return m_inputName;
-}
-
-
-std::vector<std::string> qnn_app::QnnInferenceEngine::getOutputName(){
-	if(m_outputName.empty()){
- 		size_t graphIdx = 0;
- 		auto graphInfo = (*m_graphsInfo)[graphIdx];
- 		Qnn_Tensor_t* outputs  = m_outputTensors[graphIdx];
-		for (size_t outputIdx = 0; outputIdx < graphInfo.numOutputTensors; outputIdx++) {
-			std::string outputName = QNN_TENSOR_GET_NAME(outputs[outputIdx]);
-			m_outputName.push_back(outputName);
-		}
-	}
-	return m_outputName;
-}
-
-std::vector<std::string> qnn_app::QnnInferenceEngine::getInputDataType(){
-	if(m_inputDataType_s.empty()){
- 		size_t graphIdx = 0;
- 		auto graphInfo = (*m_graphsInfo)[graphIdx];
- 		Qnn_Tensor_t* inputs  = m_inputTensors[graphIdx];
-		for (size_t inputIdx = 0; inputIdx < graphInfo.numInputTensors; inputIdx++) {
-			Qnn_DataType_t dims_inputDataType = QNN_TENSOR_GET_DATA_TYPE(inputs[inputIdx]);
-			m_inputDataType_s.push_back(dataTypeToString(dims_inputDataType));
-		}
-	}
+    std::vector<size_t> dims;
+    m_ioTensor.fillDims(dims, QNN_TENSOR_GET_DIMENSIONS(inputs[inputIdx]),
+                        QNN_TENSOR_GET_RANK(inputs[inputIdx]));
+    shapes.push_back(dims);
+  }
+  m_inputShapes[graphIdx] = shapes;
 #ifdef DEBUG_INFERENCE
-    printf("[DEBUG]m_inputDataType_s:");
-    printDataTypes(m_inputDataType_s);
-#endif 
-    return m_inputDataType_s;  
-}
-
-std::vector<std::vector<size_t>> qnn_app::QnnInferenceEngine::getOutputShapes(){
-	if(m_outputShapes.empty()){
- 		size_t graphIdx = 0;
- 		auto graphInfo = (*m_graphsInfo)[graphIdx];
- 		Qnn_Tensor_t* outputs  = m_outputTensors[graphIdx];
-		for (size_t outputIdx = 0; outputIdx < graphInfo.numOutputTensors; outputIdx++) {
-			if (QNN_TENSOR_GET_DIMENSIONS(outputs[outputIdx]) == nullptr || QNN_TENSOR_GET_RANK(outputs[outputIdx]) == 0) {
-				//printf("[ERROR] Output tensor %zu has nullptr dimensions or rank == 0\n", outputIdx);
-				continue;
-			}
-			std::vector<size_t> dims;
-			m_ioTensor.fillDims(dims, QNN_TENSOR_GET_DIMENSIONS(outputs[outputIdx]), QNN_TENSOR_GET_RANK(outputs[outputIdx]));
-			m_outputShapes.push_back(dims);
-		}
-	}
-#ifdef DEBUG_INFERENCE
-  printf("[DEBUG]m_outputShapes:");
-  printArrayOfVector(m_outputShapes);
+  printf("[DEBUG]m_inputShapes[%zu]:", graphIdx);
+  printArrayOfVector(shapes);
 #endif
-  return m_outputShapes;
+  return shapes;
 }
 
-std::vector<std::string> qnn_app::QnnInferenceEngine::getOutputDataType(){
-	if(m_outputDataType_s.empty()){
- 		size_t graphIdx = 0;
- 		auto graphInfo = (*m_graphsInfo)[graphIdx];
- 		Qnn_Tensor_t* outputs  = m_outputTensors[graphIdx];
-		for (size_t outputIdx = 0; outputIdx < graphInfo.numOutputTensors; outputIdx++) {
-			Qnn_DataType_t dims_outputDataType = QNN_TENSOR_GET_DATA_TYPE(outputs[outputIdx]);
-			m_outputDataType_s.push_back(dataTypeToString(dims_outputDataType));
-		}
-	}
+std::string qnn_app::QnnInferenceEngine::getGraphName(size_t graphIdx){
+  if (nullptr == m_graphsInfo || graphIdx >= m_graphsCount) {
+    QNN_ERROR("getGraphName: invalid graphIdx: %zu, graphsCount: %zu", graphIdx, m_graphsCount);
+    return {};
+  }
+  auto it = m_graphName.find(graphIdx);
+  if (it != m_graphName.end()) {
+    return it->second;
+  }
+  const char* name = (*m_graphsInfo)[graphIdx].graphName;
+  std::string result = (nullptr != name) ? name : "";
+  m_graphName[graphIdx] = result;
+  return result;
+}
+
+std::vector<std::string> qnn_app::QnnInferenceEngine::getInputName(size_t graphIdx){
+  if (nullptr == m_graphsInfo || graphIdx >= m_graphsCount) {
+    QNN_ERROR("getInputName: invalid graphIdx: %zu, graphsCount: %zu", graphIdx, m_graphsCount);
+    return {};
+  }
+  auto it = m_inputName.find(graphIdx);
+  if (it != m_inputName.end()) {
+    return it->second;
+  }
+
+  auto graphInfo = (*m_graphsInfo)[graphIdx];
+  Qnn_Tensor_t* inputs = m_inputTensors[graphIdx];
+  if (nullptr == inputs) { return {}; }
+  std::vector<std::string> names;
+  for (size_t inputIdx = 0; inputIdx < graphInfo.numInputTensors; inputIdx++) {
+    names.push_back(QNN_TENSOR_GET_NAME(inputs[inputIdx]));
+  }
+  m_inputName[graphIdx] = names;
+  return names;
+}
+
+
+std::vector<std::string> qnn_app::QnnInferenceEngine::getOutputName(size_t graphIdx){
+  if (nullptr == m_graphsInfo || graphIdx >= m_graphsCount) {
+    QNN_ERROR("getOutputName: invalid graphIdx: %zu, graphsCount: %zu", graphIdx, m_graphsCount);
+    return {};
+  }
+  auto it = m_outputName.find(graphIdx);
+  if (it != m_outputName.end()) {
+    return it->second;
+  }
+
+  auto graphInfo = (*m_graphsInfo)[graphIdx];
+  Qnn_Tensor_t* outputs  = m_outputTensors[graphIdx];
+  if (nullptr == outputs) { return {}; }  // no tensors set up for this graph
+  std::vector<std::string> names;
+  for (size_t outputIdx = 0; outputIdx < graphInfo.numOutputTensors; outputIdx++) {
+    names.push_back(QNN_TENSOR_GET_NAME(outputs[outputIdx]));
+  }
+  m_outputName[graphIdx] = names;
+  return names;
+}
+
+std::vector<std::string> qnn_app::QnnInferenceEngine::getInputDataType(size_t graphIdx){
+  if (nullptr == m_graphsInfo || graphIdx >= m_graphsCount) {
+    QNN_ERROR("getInputDataType: invalid graphIdx: %zu, graphsCount: %zu", graphIdx, m_graphsCount);
+    return {};
+  }
+  auto it = m_inputDataType_s.find(graphIdx);
+  if (it != m_inputDataType_s.end()) {
+    return it->second;
+  }
+
+  auto graphInfo = (*m_graphsInfo)[graphIdx];
+  Qnn_Tensor_t* inputs  = m_inputTensors[graphIdx];
+  if (nullptr == inputs) { return {}; }  // no tensors set up for this graph
+  std::vector<std::string> dtypes;
+  for (size_t inputIdx = 0; inputIdx < graphInfo.numInputTensors; inputIdx++) {
+    dtypes.push_back(dataTypeToString(QNN_TENSOR_GET_DATA_TYPE(inputs[inputIdx])));
+  }
+  m_inputDataType_s[graphIdx] = dtypes;
 #ifdef DEBUG_INFERENCE
-	printf("[DEBUG]m_outputDataType_s:");
-	printDataTypes(m_outputDataType_s);
+  printf("[DEBUG]m_inputDataType_s[%zu]:", graphIdx);
+  printDataTypes(dtypes);
 #endif
-	return m_outputDataType_s;
+  return dtypes;
+}
+
+std::vector<std::vector<size_t>> qnn_app::QnnInferenceEngine::getOutputShapes(size_t graphIdx){
+  if (nullptr == m_graphsInfo || graphIdx >= m_graphsCount) {
+    QNN_ERROR("getOutputShapes: invalid graphIdx: %zu, graphsCount: %zu", graphIdx, m_graphsCount);
+    return {};
+  }
+  auto it = m_outputShapes.find(graphIdx);
+  if (it != m_outputShapes.end()) {
+    return it->second;
+  }
+
+  std::vector<std::vector<size_t>> shapes;
+  auto graphInfo = (*m_graphsInfo)[graphIdx];
+  Qnn_Tensor_t* outputs = m_outputTensors[graphIdx];
+  if (nullptr == outputs) {
+    QNN_ERROR("getOutputShapes: no output tensors for graph %zu", graphIdx);
+    return {};
+  }
+  for (size_t outputIdx = 0; outputIdx < graphInfo.numOutputTensors; outputIdx++) {
+    if (QNN_TENSOR_GET_DIMENSIONS(outputs[outputIdx]) == nullptr ||
+        QNN_TENSOR_GET_RANK(outputs[outputIdx]) == 0) {
+        continue;
+    }
+    std::vector<size_t> dims;
+    m_ioTensor.fillDims(dims, QNN_TENSOR_GET_DIMENSIONS(outputs[outputIdx]),
+                        QNN_TENSOR_GET_RANK(outputs[outputIdx]));
+    shapes.push_back(dims);
+  }
+  m_outputShapes[graphIdx] = shapes;
+
+#ifdef DEBUG_INFERENCE
+  printf("[DEBUG]m_outputShapes[%zu]:", graphIdx);
+  printArrayOfVector(shapes);
+#endif
+  return shapes;
+}
+
+std::vector<std::string> qnn_app::QnnInferenceEngine::getOutputDataType(size_t graphIdx){
+  if (nullptr == m_graphsInfo || graphIdx >= m_graphsCount) {
+    QNN_ERROR("getOutputDataType: invalid graphIdx: %zu, graphsCount: %zu", graphIdx, m_graphsCount);
+    return {};
+  }
+  auto it = m_outputDataType_s.find(graphIdx);
+  if (it != m_outputDataType_s.end()) {
+    return it->second;
+  }
+
+  std::vector<std::string> dtypes;
+  auto graphInfo = (*m_graphsInfo)[graphIdx];
+  Qnn_Tensor_t* outputs = m_outputTensors[graphIdx];
+  if (nullptr == outputs) {
+    QNN_ERROR("getOutputDataType: no output tensors for graph %zu", graphIdx);
+    return {};
+  }
+  for (size_t outputIdx = 0; outputIdx < graphInfo.numOutputTensors; outputIdx++) {
+    Qnn_DataType_t dims_outputDataType = QNN_TENSOR_GET_DATA_TYPE(outputs[outputIdx]);
+    dtypes.push_back(dataTypeToString(dims_outputDataType));
+  }
+  m_outputDataType_s[graphIdx] = dtypes;
+
+#ifdef DEBUG_INFERENCE
+  printf("[DEBUG]m_outputDataType_s[%zu]:", graphIdx);
+  printDataTypes(dtypes);
+#endif
+  return dtypes;
 }
 
 qnn_app::StatusCode qnn_app::QnnInferenceEngine::executeGraphsBuffers(std::vector<uint8_t*>& inputBuffers, 
@@ -1907,7 +2161,7 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::executeGraphsBuffers(std::vecto
           QNN_DEBUG("Successfully populated input tensors for graphIdx: %d", graphIdx);
           Qnn_ErrorHandle_t executeStatus = QNN_GRAPH_NO_ERROR;
 
-          if (!m_isGpu && false == m_runInCpu && "default" != perfProfile && false == boostPerformance(m_perfInfra, perfProfile)) {
+          if (!m_isGpu && false == m_runInCpu && "default" != perfProfile && false == boostPerformance(m_perfInfra, perfProfile, m_powerConfigIds)) {
             QNN_ERROR("Performance boost failure");
           }
 
@@ -1920,7 +2174,7 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::executeGraphsBuffers(std::vecto
                                                               m_profileBackendHandle,
                                                               nullptr);
 
-          if (!m_isGpu && false == m_runInCpu && "default" != perfProfile && false == resetPerformance(m_perfInfra)) {
+          if (!m_isGpu && false == m_runInCpu && "default" != perfProfile && false == resetPerformance(m_perfInfra, m_powerConfigIds)) {
             QNN_ERROR("Performance reset failure");
           }
 
@@ -2086,10 +2340,17 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::executeGraphsBuffers(std::vecto
 
 // zw.
 qnn_app::StatusCode qnn_app::QnnInferenceEngine::freeGraphs() {
-  qnn_wrapper_api::freeGraphsInfo(&m_graphsInfo, m_graphsCount);
+  if (m_graphsInfo == nullptr || *m_graphsInfo == nullptr) {
+    m_graphsInfo = nullptr;
+    m_graphsCount = 0;
+    return StatusCode::SUCCESS;
+  }
+  const auto status = qnn_wrapper_api::freeGraphsInfo(&m_graphsInfo, m_graphsCount);
   m_graphsInfo = nullptr;
-
-  return StatusCode::SUCCESS;
+  m_graphsCount = 0;
+  return status == qnn_wrapper_api::MODEL_NO_ERROR
+             ? StatusCode::SUCCESS
+             : StatusCode::FAILURE;
 }
 
 qnn_app::StatusCode qnn_app::QnnInferenceEngine::initializeLog() {
@@ -2126,11 +2387,7 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::initializePerformance() {
     Qnn_ErrorHandle_t infraStatus = m_qnnFunctionPointers.qnnInterface.deviceGetInfrastructure(&deviceInfra);
     if (QNN_SUCCESS != infraStatus) {
         if (QNN_DEVICE_ERROR_UNSUPPORTED_FEATURE == infraStatus) {
-            // Non-HTP backends (CPU) do not expose device power infrastructure.
-            // Set m_runInCpu=true so that destroyPerformance(), boostPerformance()
-            // and resetPerformance() short-circuit via their existing
-            // `if (true == m_runInCpu) return StatusCode::SUCCESS` guard —
-            // preventing a crash from uninitialized m_perfInfra/m_powerConfigId.
+            // Non-HTP backends do not expose device power infrastructure.
             m_runInCpu = true;
             return StatusCode::SUCCESS;
         }
@@ -2140,25 +2397,44 @@ qnn_app::StatusCode qnn_app::QnnInferenceEngine::initializePerformance() {
 
     QnnHtpDevice_Infrastructure_t* htpInfra = static_cast<QnnHtpDevice_Infrastructure_t*>(deviceInfra);
     m_perfInfra = htpInfra->perfInfra;
-    uint32_t deviceId = m_multiCoreDeviceConfig.deviceId; //0;
-    uint32_t coreId = m_multiCoreDeviceConfig.coreIdVec.empty()? 0 : *std::min_element(m_multiCoreDeviceConfig.coreIdVec.begin(), m_multiCoreDeviceConfig.coreIdVec.end()); //0;
-    QNN_INFO("qnn_app::QnnInferenceEngine::initializePerformance,deviceId=%u, coreId=%u\n",deviceId,coreId);
-    if (QNN_SUCCESS != m_perfInfra.createPowerConfigId(deviceId, coreId, &m_powerConfigId)) {
-        QNN_ERROR("Failure in createPowerConfigId()");
-        return StatusCode::FAILURE;
+    uint32_t deviceId = m_multiCoreDeviceConfig.deviceId;
+
+    std::vector<uint32_t> coreIds = m_multiCoreDeviceConfig.coreIdVec;
+    if (coreIds.empty()) coreIds.push_back(0);
+
+    m_powerConfigIds.clear();
+    m_powerConfigIds.reserve(coreIds.size());
+    for (uint32_t coreId : coreIds) {
+        uint32_t cfgId = 0;
+        QNN_INFO("qnn_app::QnnInferenceEngine::initializePerformance,deviceId=%u, coreId=%u\n", deviceId, coreId);
+        if (QNN_SUCCESS != m_perfInfra.createPowerConfigId(deviceId, coreId, &cfgId)) {
+            QNN_ERROR("Failure in createPowerConfigId() for coreId=%u", coreId);
+            return StatusCode::FAILURE;
+        }
+        m_powerConfigIds.push_back(cfgId);
+        sg_powerConfigIds.insert(cfgId);
     }
-    sg_powerConfigIds.insert(m_powerConfigId);
+    m_powerConfigId = m_powerConfigIds.front();
+    m_isPerformanceInitialized = true;
     return StatusCode::SUCCESS;
 }
 
 qnn_app::StatusCode qnn_app::QnnInferenceEngine::destroyPerformance() {
-    if (true == m_runInCpu || m_isGpu)
+    if (!m_isPerformanceInitialized)
         return StatusCode::SUCCESS;
 
-    if (QNN_SUCCESS != m_perfInfra.destroyPowerConfigId(m_powerConfigId)) {
-        QNN_ERROR("Failure in destroyPowerConfigId()");
-        return StatusCode::FAILURE;
+    StatusCode result = StatusCode::SUCCESS;
+    for (uint32_t cfgId : m_powerConfigIds) {
+        const auto status = m_perfInfra.destroyPowerConfigId(cfgId);
+        // Treat the opaque id as consumed regardless of backend status; retrying
+        // an indeterminate native handle risks double release.
+        sg_powerConfigIds.erase(cfgId);
+        if (QNN_SUCCESS != status) {
+            QNN_ERROR("Failure in destroyPowerConfigId() for contextId=%u", cfgId);
+            result = StatusCode::FAILURE;
+        }
     }
-    sg_powerConfigIds.erase(m_powerConfigId);
-    return StatusCode::SUCCESS;
+    m_powerConfigIds.clear();
+    m_isPerformanceInitialized = false;
+    return result;
 }

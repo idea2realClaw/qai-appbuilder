@@ -1,0 +1,96 @@
+{
+  "generatedAt": "2026-08-11",
+  "count": 3,
+  "discussions": "https://github.com/qualcomm/qai-appbuilder/discussions/categories/show-and-tell",
+  "issues": "https://github.com/qualcomm/qai-appbuilder/issues",
+  "contributors": [
+    {
+      "name": "shengtin",
+      "github": "",
+      "apps": 1
+    },
+    {
+      "name": "Tim",
+      "github": "tim202503",
+      "apps": 1
+    },
+    {
+      "name": "YeWenxuan64",
+      "github": "YeWenxuan64",
+      "apps": 1
+    }
+  ],
+  "apps": [
+    {
+      "slug": "real-esrgan-x4plus",
+      "name": "Real-ESRGAN x4plus",
+      "path": "../samples/models/computer_vision/super_resolution/real_esrgan_x4plus/python",
+      "category": "vision",
+      "official": false,
+      "author": "shengtin",
+      "authorGithub": "",
+      "short": "Upscale any image 4× with Real-ESRGAN x4plus, running fully on the Snapdragon NPU (HTP) via QAI AppBuilder.",
+      "tags": [
+        "super-resolution",
+        "upscale",
+        "real-esrgan",
+        "rrdbnet",
+        "dlc",
+        "onnx",
+        "offline"
+      ],
+      "screenshot": "../samples/models/computer_vision/super_resolution/real_esrgan_x4plus/assets/screenshot.png",
+      "run": "python real_esrgan_x4plus.py",
+      "homepage": "https://aihub.qualcomm.com/compute/models/real_esrgan_x4plus",
+      "source": "https://github.com/qualcomm/qai-appbuilder/tree/main/samples/models/computer_vision/super_resolution/real_esrgan_x4plus/python",
+      "createdAt": "2026-07-22"
+    },
+    {
+      "slug": "track-anything",
+      "name": "Track-Anything",
+      "path": "../samples/models/computer_vision/video_object_tracking/track_anything/python",
+      "category": "vision",
+      "official": false,
+      "author": "Tim",
+      "authorGithub": "tim202503",
+      "short": "Click a target in any video and track it frame-by-frame with XMem segmentation, running fully on the Snapdragon NPU.",
+      "tags": [
+        "segmentation",
+        "video",
+        "tracking",
+        "xmem",
+        "onnx",
+        "offline"
+      ],
+      "screenshot": "../samples/models/computer_vision/video_object_tracking/track_anything/assets/screenshot.png",
+      "run": "python track_anything.py",
+      "homepage": "https://aihub.qualcomm.com/compute/models/track_anything?domain=Computer+Vision&useCase=Video+Object+Tracking",
+      "source": "https://github.com/qualcomm/qai-appbuilder/tree/main/samples/models/computer_vision/video_object_tracking/track_anything/python",
+      "createdAt": "2026-07-22"
+    },
+    {
+      "slug": "edge-inferencer",
+      "name": "Edge Inferencer",
+      "path": "edge-inferencer",
+      "category": "other",
+      "official": false,
+      "author": "YeWenxuan64",
+      "authorGithub": "YeWenxuan64",
+      "short": "Reusable QNN inference executors (single/multi-process, async, shared-memory) for running models on the Snapdragon NPU, with a runnable demo.",
+      "tags": [
+        "qnn",
+        "npu",
+        "htp",
+        "inference",
+        "multiprocessing",
+        "shared-memory",
+        "library"
+      ],
+      "screenshot": "edge-inferencer/assets/screenshot.png",
+      "run": "python main.py",
+      "homepage": "https://github.com/YeWenxuan64/Edge_Inferencer",
+      "source": "https://github.com/YeWenxuan64/Edge_Inferencer",
+      "createdAt": "2026-07-30"
+    }
+  ]
+}

@@ -1,81 +1,84 @@
-# Source code
+## Service
 
-## Service:
+This folder contains the C++ implementation of the service. It compiles for Windows, Android, and Linux.
 
-The code under this folder is C++ implementation of the service. It can be compiled to Windows, Android and Linux
-target.
+Once built, see [USAGE](USAGE.MD) for how to use it.
 
-When you finished building task , please goto [USAGE](USAGE.MD) to learn how to use it.
+### Get the source
 
-
-### Prepare the repositories
-
-Use below command to clone the whole repository and the dependency 3rd party libraries.
+Clone the whole repository, including the third-party dependencies:
 
 ```
 git clone https://github.com/qualcomm/qai-appbuilder.git --recursive
 ```
 
-## Build For Windows:
+## Build for Windows
 
-### Prepare environment:<br>
+### Prepare the environment
 
-Install these before you compile this service.<br>
+Install these before compiling:
 
 - Qualcomm® AI Runtime SDK
 - CMake
-- Visual Studio Build Toos 2022(clang, v143)
+- Visual Studio Build Tools 2022 (clang, v143)
 - Ninja
 
-Open a 'Command Prompt' window (not PowerShell) to compile the libraries.
+Use a Command Prompt window, not PowerShell, to compile.
 
-### Set QAIRT SDK Version:<br>
+### Set the QAIRT SDK version
 
-After installing Qualcomm® AI Runtime SDK, It usually located at `C:\Qualcomm\AIStack\QAIRT\2.42.0.251225`. We can make
-it as an environment variable.
+After installing Qualcomm® AI Runtime SDK, it's usually located at `C:\Qualcomm\AIStack\QAIRT\2.44.0.260225\`
+(use whatever version you actually installed — this is only an example). Export it as an
+environment variable:
 
-`Set QNN_SDK_ROOT=C:\Qualcomm\AIStack\QAIRT\2.42.0.251225\`
+`Set QNN_SDK_ROOT=C:\Qualcomm\AIStack\QAIRT\2.44.0.260225\`
 
-### Build GenieAPIServer & GenieAPIClient:<br>
+**`QNN_SDK_ROOT` must be set before configuring CMake**, since the build reads it at configure time.
 
-GenieServices can access the BIN/MNN/GGUF format AI model as capabilities.
-you can add `-DOption=ON` and end of command to select it.
+### Build GenieAPIService & GenieAPIClient
 
-| Option     | Function                  | Default |
-|------------|:--------------------------|---------|
-| `USE_MNN`  | Support mnn format model  | OFF     |
-| `USE_GGUF` | Support gguf format model | OFF     |
+GenieServices can access BIN/MNN/GGUF format AI models as capabilities.
+**Windows/MSVC is the only platform that supports multiple backends at the same time** — add
+`-DOption=ON` at the end of the CMake configure command to select one. Linux and Android builds are
+fixed to QNN/Genie-only and don't accept these options (see [BUILD_LINUX.md](BUILD_LINUX.md) and
+[BUILD_ANDROID_README.md](BUILD_ANDROID_README.md)).
+
+| Option         | Function                                                            | Default |
+|----------------|:---------------------------------------------------------------------|---------|
+| `USE_MNN`      | Support mnn format model (CPU backend)                             | OFF     |
+| `USE_GGUF`     | Support gguf format model (GPU backend via llama.cpp, falls back to CPU) | OFF     |
+| `BUILD_AS_DLL` | Build only the `GenieAPILibrary.dll` target. Default OFF builds the full set (exe + dll + all examples: `GenieAPIClient`, `SampleApp`, `examples/tools`). | OFF |
 
 ```
 cd samples\genie\c++\Service
 mkdir build && cd build
-cmake -S .. -B . -A ARM64 ..
+cmake -S .. -B . -A ARM64 -DUSE_MNN=ON -DUSE_GGUF=ON
 cmake --build . --config Release --parallel 4
 ```
 
-Then the full release will locate at `Service\GenieSerivce_v2.1.4`
+Then the full release is located at `Service\GenieService-win-arm64\` (fixed name, no version suffix;
+set by `BUILD_PATH` in `Service/CMakeLists.txt`).
 
-## Build for Android: <br>
+## Build for Android
 
-For Android builds, we provide an automated build script that handles all dependencies and generates a ready-to-install APK.
+An automated script handles all dependencies and produces a ready-to-install APK.
 
-**Please refer to the [Android Build Guide](BUILD_ANDROID_README.md) for detailed instructions.**
+**See the [Android Build Guide](BUILD_ANDROID_README.md) for full instructions.**
 
-The automated build script (`build_android.bat`) will:
-- Build libappbuilder.so and all dependencies
-- Build GenieAPIService
-- Copy all required QNN SDK libraries
-- Generate a signed Android APK with all libraries included
+`build_android.bat`:
+- Builds `libappbuilder.so` and its dependencies
+- Builds `GenieAPIService`
+- Copies the required QNN SDK libraries
+- Generates a signed Android APK with all libraries included
 
-Simply run:
 ```cmd
-cd qai-appbuilder\samples\genie\c++
+cd qai-appbuilder\samples\genie\c++\Service
 build_android.bat
 ```
 
 For manual configuration and troubleshooting, see [BUILD_ANDROID_README.md](BUILD_ANDROID_README.md).
 
-## Build For Linux (ARM64):
+## Build for Linux (ARM64)
 
 Building the service on a Qualcomm-based ARM64 Linux device uses the **same
 toolchain and SDK** as the QAI AppBuilder Linux build. If your machine can
@@ -91,7 +94,9 @@ chmod +x build_linux.sh
 ./build_linux.sh
 ```
 
-The output goes to `samples/genie/c++/Service/GenieService_v<VERSION>/`.
+The output goes to `samples/genie/c++/Service/build-linux/GenieService-linux-arm64/`
+(fixed name, no version suffix; the Linux build is fixed to QNN/Genie-only — `USE_MNN`/`USE_GGUF`
+are not available here; see [BUILD_LINUX.md](BUILD_LINUX.md) for details).
 
 For all options, runtime setup, and troubleshooting see
 [BUILD_LINUX.md](BUILD_LINUX.md).

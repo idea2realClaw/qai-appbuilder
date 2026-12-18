@@ -1,14 +1,14 @@
 <br>
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/qualcomm/qai-appbuilder/main/docs/images/qai_banner.svg" alt="QAI AppBuilder & QAI ModelBuilder" width="900" height="150">
+  <img src="https://raw.githubusercontent.com/qualcomm/qai-appbuilder/main/docs/images/qai_banner.svg" alt="QAI AppBuilder" width="900" height="150">
 </div>
 
 <br>
 
 <div align="center">
   <a href="https://github.com/qualcomm/qai-appbuilder"><img src="https://img.shields.io/github/stars/qualcomm/qai-appbuilder" alt="stars"></a>
-  <a href="https://github.com/qualcomm/qai-appbuilder/releases/tag/v2.48.40"><img src="https://img.shields.io/badge/Release-v3.0.0-green" alt="Release"></a>
+  <a href="https://github.com/qualcomm/qai-appbuilder/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/Release-v3.0.0-green" alt="Release"></a>
   <a href="https://opensource.org/license/BSD-3-clause"><img src="https://img.shields.io/badge/License-BSD--3--Clause-blue" alt="License: BSD 3-Clause"></a>
   <a href="https://www.python.org/downloads/windows/"><img src="https://img.shields.io/badge/Python-00599C?logo=Python" alt="Python"></a>
   <a href="https://en.cppreference.com/w/cpp/compiler_support"><img src="https://img.shields.io/badge/C++-999999?logo=c%2B%2B" alt="C++"></a>
@@ -22,14 +22,122 @@
 
 ## QAI AppBuilder
 
-The **Quick AI Application Builder** (this repository) is also referred to as "QAI AppBuilder" in the source code and documentation. It is an extension of the [Qualcomm® AI Runtime SDK](https://softwarecenter.qualcomm.com/#/catalog/item/Qualcomm_AI_Runtime_SDK) that substantially lowers the complexity of on-device AI model deployment for developers.
+**QAI AppBuilder** (the "Quick AI Application Builder", this repository) is an open-source,
+**on-device AI application platform** built on top of the
+[Qualcomm® AI Runtime SDK](https://softwarecenter.qualcomm.com/#/catalog/item/Qualcomm_AI_Runtime_SDK).
+Just describe the app you want in plain language — the AI Agent turns it into a complete,
+runnable application on the Snapdragon NPU, with **no coding required**.
 
-With QAI AppBuilder, a single natural language prompt drives the full AI application build pipeline — no coding required:
+### From an idea to a running app — in one conversation
 
-- **Path A — Pre-built models from AI Hub**: The [AI Hub Model Run Skill](tools/qaimodelbuilder/skills/aihub-model-run) automatically downloads pre-exported QNN models directly from [Qualcomm AI Hub](https://aihub.qualcomm.com/compute/models) and runs inference on the Snapdragon NPU without any conversion step.
-- **Path B — Custom model conversion**: The [Model Builder Skill](tools/qaimodelbuilder/factory/chat_features/model-builder) takes your own PyTorch or ONNX model and automatically handles the full pipeline — export, quantization (FP16 / W8A16 / W8A8 / W4A8), and context binary generation via QAIRT SDK — producing an optimized `.bin`/`.dlc` ready for on-device inference.
+At the center of QAI AppBuilder is the **App Builder**: tell the Agent what you want to build
+("*a screenshot OCR tool*", "*a voice-memo transcriber*", "*a real-time speech translator*")
+and it assembles a complete, self-contained local application for you — picking the right
+models, wiring up the pipeline, and generating the UI. The default output is a lightweight
+local web app; with a custom prompt the Agent can produce a CLI tool, a desktop utility, or a
+batch script just as easily.
 
-Both paths converge on the same **NPU inference engine** (`QNNContext` via `qai-appbuilder`), running fully on-device on Snapdragon series — no internet connection required at inference time.
+To do this, the Agent draws on **on-device Model Packs** (Whisper, Zipformer-ZH, MeloTTS,
+PP-OCR and more) and, whenever it needs a model that isn't packaged yet, resolves it
+automatically — downloading a pre-built model straight from
+[Qualcomm AI Hub](https://aihub.qualcomm.com/compute/models) when one exists, or converting
+your own PyTorch / ONNX model (export → quantization → context-binary generation → accuracy
+validation via QAIRT SDK) when it doesn't. Either way, you never leave the conversation, and
+every model ends up running on the same on-device NPU engine (`QNNContext` via
+`qai-appbuilder`).
+
+### Why it matters
+
+- **Minutes, not days** — get a working local AI app without hand-writing a UI or wiring up
+  model I/O yourself.
+- **Truly on-device** — every model runs on the Snapdragon NPU; your data never leaves the
+  machine. No internet connection is needed at inference time.
+- **Private by design** — a natural fit for privacy-sensitive scenarios (corporate documents,
+  medical images, personal recordings), backed by a built-in security module that gates every
+  file, command, and tool the Agent touches.
+- **Extensible** — the Agent is driven by hot-reloadable **Skills** and **Model Packs**; add a
+  new self-contained module and the Agent picks it up automatically.
+
+---
+
+### Get Started with QAI AppBuilder
+
+> **QAI AppBuilder** is the natural-language Agent platform for the App Builder,
+> Model Builder, and AI Hub Model Run capabilities described above all live here. Grab the
+> pre-built package below and you'll have a running, on-device AI app builder in **two commands**.
+
+<div align="center">
+  <a href="https://github.com/qualcomm/qai-appbuilder/releases/download/v3.0.0/qaiappbuilder.zip"><img src="https://img.shields.io/badge/Download-QAI%20AppBuilder%20v3.0.0-2ea44f?style=for-the-badge" alt="Download QAI AppBuilder"></a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/qualcomm/qai-appbuilder/tree/main/tools/qaiappbuilder"><img src="https://img.shields.io/badge/Browse%20Source-tools/qaiappbuilder-24292e?style=for-the-badge&logo=github" alt="Browse QAI AppBuilder source code"></a>
+</div>
+
+<br>
+
+> ## 🎁 Sign in and get **10 million free tokens**
+>
+> **Just sign in with your Qualcomm account to unlock a free allocation of 10 million tokens and start using QAI AppBuilder.** No separate API key is required to try the built-in cloud AI experience. 🚀
+>
+> ✨ **One account. 10M tokens. Start building.**
+
+**Just want to use it? Two steps:**
+
+> **Platform:** Windows on Snapdragon (ARM64). No admin rights needed — `Setup.bat` automatically
+> downloads Python, Node.js, QAIRT SDK, and model weights for you.
+
+1. **Download & unzip**
+   [`qaiappbuilder.zip`](https://github.com/qualcomm/qai-appbuilder/releases/download/v3.0.0/qaiappbuilder.zip),
+   then open `cmd.exe` in the extracted folder.
+
+2. **Run two commands** — the first installs the environment (one-time), the second launches the
+   WebUI and opens your browser:
+
+```cmd
+Setup.bat
+Start.bat
+```
+
+On Linux (Ubuntu aarch64/x86_64), unzip/clone the project instead and run the equivalent shell
+scripts from a terminal:
+
+```bash
+bash setup.sh
+bash start.sh
+```
+
+Your browser opens the QAI AppBuilder WebUI — start chatting to build an app, convert a model,
+or run one straight from AI Hub.
+
+**Want to read or modify the code?** The complete QAI AppBuilder project lives at
+[`tools/qaiappbuilder`](https://github.com/qualcomm/qai-appbuilder/tree/main/tools/qaiappbuilder).
+Clone the repo, then run `Setup.bat` → `Build.bat` → `Start.bat` to launch from source.
+
+> 📖 **Docs inside the QAI AppBuilder project:**
+>
+> | Document | Description |
+> |----------|-------------|
+> | [README](tools/qaiappbuilder/README.md) \| [中文](tools/qaiappbuilder/README.zh-CN.md) | Full project overview — architecture, features, configuration, skill system, FAQ |
+> | [Quick Start](tools/qaiappbuilder/QUICK-START.md) \| [中文](tools/qaiappbuilder/QUICK-START.zh-CN.md) | 1-page cheat-sheet — dev mode / desktop app (Tauri) / release build, and which `.bat` to run when |
+## ☁️ Connect Cloud AI Models
+
+### About Route1
+
+**Route1** is the built-in default cloud provider — no need to apply for your own API key, works out of the box, and is a convenient way to quickly try out the system's features. **Route1 allocates a fixed token quota per Qualcomm account**: once the quota is exhausted, this provider becomes unavailable, and you can switch to a third-party cloud model you configure yourself (see the setup steps below). For long-term or heavy usage, we recommend connecting your own cloud model provider.
+
+> **QAI AppBuilder can connect to any OpenAI-compatible third-party cloud AI model** (e.g. OpenAI, Azure OpenAI, DeepSeek, Qwen, Kimi, etc.), for use in model conversion and to power the [LLM Multi-Model Agent Pipeline](#llm-multi-model-agent-pipeline) that autonomously orchestrates your local App Builder Packs.
+
+### Setup Steps
+
+1. **Open Settings** — click **Settings** in the left-hand sidebar menu.
+2. **Go to the Cloud Models tab** — click **Cloud Models** at the top of the Settings page.
+3. **Add a model** — click **Add Model** and fill in the popup form:
+   - **Base URL**: the OpenAI-compatible API endpoint provided by the third-party service
+   - **API Key**: your key (stored encrypted via the OS keyring once saved — never written in plaintext)
+   - **Model Name**: the model identifier provided by the service (e.g. `gpt-4o`, `deepseek-chat`, `qwen-plus`, etc.)
+4. **Save** — the change takes effect immediately, no restart required. The newly added cloud model appears in the model selector in the chat UI.
+
+> You can repeat these steps to add multiple third-party cloud model providers and switch between them freely in the chat UI. If your network requires a proxy to reach the cloud API, configure an outbound proxy under **Settings → App Config** (network section) — see [Network Proxy](#network-proxy).
+
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/qualcomm/qai-appbuilder/main/docs/images/qai_appbuilder_agent.svg" alt="QAI AppBuilder Agent Capabilities" width="1330" height="488">
@@ -277,6 +385,21 @@ See [samples/README.md](samples/README.md) for the full guide including environm
 
 ---
 
+## Community Apps
+
+On-device AI apps built by **the community** on top of QAI AppBuilder — every app
+runs locally on the Snapdragon NPU, no internet needed at inference time. Browse
+the full gallery (with category filters and a contributor wall) in
+[`CommunityApps/`](CommunityApps/); each app is auto-discovered from its `app.json`.
+
+> **Want your app here?** See the [Community Apps submission guide](docs/community.md)
+> or post in
+> [Discussions → Show & Tell](https://github.com/qualcomm/qai-appbuilder/discussions/categories/show-and-tell).
+> Add a folder with an `app.json`, run `python CommunityApps/build_gallery.py`, and
+> your app appears in the gallery, the index table, and the contributor wall.
+
+---
+
 ## Third-Party App List
 
 | App | Description |
@@ -323,14 +446,7 @@ QAI AppBuilder is licensed under the BSD 3-clause "New" or "Revised" License. Ch
 ---
 
 ## Star History
-
-<a href="https://www.star-history.com/#qualcomm/qai-appbuilder&Date">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=qualcomm/qai-appbuilder&type=Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=qualcomm/qai-appbuilder&type=Date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=qualcomm/qai-appbuilder&type=Date" />
- </picture>
-</a>
+[![Star History Chart](https://star-history.dera.page/svg?repos=qualcomm/qai-appbuilder&type=date&legend=top-left)](https://star-history.dera.page/#qualcomm/qai-appbuilder&type=date&legend=top-left)
 
 ---
 

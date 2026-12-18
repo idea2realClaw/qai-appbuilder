@@ -9,7 +9,10 @@
 
 #include <memory>
 #include <queue>
-
+#include <map>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include "IOTensor.hpp"
 #include "DynamicLoadUtil.hpp"
 #include "Lora.hpp"
@@ -20,11 +23,17 @@
 
 
 #include "QnnDevice.h"
+#ifdef __linux__
+#include <unistd.h>  // issue#97: pid_t for fork-safety guard
+#endif
 
-bool disableDcvs(QnnHtpDevice_PerfInfrastructure_t perfInfra);
-bool enableDcvs(QnnHtpDevice_PerfInfrastructure_t perfInfra);
-bool boostPerformance(QnnHtpDevice_PerfInfrastructure_t perfInfra, std::string perfProfile);
-bool resetPerformance(QnnHtpDevice_PerfInfrastructure_t perfInfra);
+bool disableDcvs(QnnHtpDevice_PerfInfrastructure_t perfInfra, const std::vector<uint32_t>& contextIds);
+bool enableDcvs(QnnHtpDevice_PerfInfrastructure_t perfInfra, const std::vector<uint32_t>& contextIds);
+bool boostPerformance(QnnHtpDevice_PerfInfrastructure_t perfInfra, std::string perfProfile,
+                       const std::vector<uint32_t>& contextIds);
+bool resetPerformance(QnnHtpDevice_PerfInfrastructure_t perfInfra, const std::vector<uint32_t>& contextIds);
+uint32_t getPowerConfigId();
+std::vector<uint32_t> getAllPowerConfigIds();
 
 namespace qnn {
 namespace tools {
@@ -153,27 +162,37 @@ class QnnInferenceEngine {
                                   std::vector<uint8_t*>& outputBuffers, std::vector<size_t>& outputSize,
                                   std::string perfProfile, size_t graphIndex = 0, size_t share_memory_size = 0);
   // issue#24
-  std::vector<std::vector<size_t>> getInputShapes();
-  std::vector<std::string> getInputDataType();
-  std::vector<std::vector<size_t>> getOutputShapes();
-  std::vector<std::string> getOutputDataType();
-  std::string getGraphName();
-  std::vector<std::string> getInputName();
-  std::vector<std::string> getOutputName();
+  std::vector<std::vector<size_t>> getInputShapes(size_t graphIdx = 0);
+  std::vector<std::string> getInputDataType(size_t graphIdx = 0);
+  std::vector<std::vector<size_t>> getOutputShapes(size_t graphIdx = 0);
+  std::vector<std::string> getOutputDataType(size_t graphIdx = 0);
+  std::string getGraphName(size_t graphIdx = 0);
+  std::vector<std::string> getInputName(size_t graphIdx = 0);
+  std::vector<std::string> getOutputName(size_t graphIdx = 0);
   uint64_t getProfilingEvent(uint32_t eventType);
-  qnn_wrapper_api::GraphInfo_t **m_graphsInfo;
-  uint32_t m_graphsCount;
+  qnn_wrapper_api::GraphInfo_t **m_graphsInfo{nullptr};
+  uint32_t m_graphsCount{0};
+
 
   StatusCode initializeLog();
   StatusCode setLogLevel(QnnLog_Level_t logLevel);
 
   void setIsGpu(bool isGpu) { m_isGpu = isGpu; }
   void setIsCpu(bool isCpu) { m_runInCpu = isCpu; }
+  void setEnabledGraphs(const std::vector<std::string>& graphNames) { m_enabledGraphs = graphNames; }
 
   StatusCode initializePerformance();
   StatusCode destroyPerformance();
 
-  virtual ~QnnInferenceEngine();
+  /// Unified, idempotent teardown.  Releases all QNN resources in the
+  /// correct dependency order (tensors → performance → graphs → context →
+  /// device → profile → backend → log → DLC).  Safe to call multiple
+  /// times — only the first call does work.  The destructor delegates to
+  /// this, so explicit callers and the destructor share ONE code path,
+  /// eliminating double-free risks.
+  StatusCode shutdown() noexcept;
+
+  virtual ~QnnInferenceEngine() noexcept;
 
  private:
   StatusCode extractBackendProfilingInfo(Qnn_ProfileHandle_t profileHandle);
@@ -185,6 +204,7 @@ class QnnInferenceEngine {
   StatusCode composeGraphsFromDlc();
   StatusCode getDevicePlatformInfo(const QnnDevice_PlatformInfo_t *&platformInfoPtr);
   StatusCode setupDeviceConfig(QnnDevice_Config_t* devConfigPtr, MultiCoreDeviceConfig_t* multicoreConfigPtr);
+  StatusCode setupContextConfigs();
   static const std::string s_defaultOutputPath;
 
   QnnFunctionPointers m_qnnFunctionPointers;
@@ -201,6 +221,12 @@ class QnnInferenceEngine {
   QnnBackend_Config_t **m_backendConfig = nullptr;
   Qnn_ContextHandle_t m_context         = nullptr;
   QnnContext_Config_t **m_contextConfig = nullptr;
+  std::vector<std::string> m_enabledGraphs;
+  std::vector<int> m_enabledGraphIndex;
+  // Memory needs to be maintained.
+  std::vector<const char *> m_enabledGraphCstr;
+  QnnContext_Config_t m_enabledGraphsCfg;
+  std::vector<QnnContext_Config_t *> m_contextConfigPtrs;
   bool m_debug;
   iotensor::OutputDataType m_outputDataType;
   iotensor::InputDataType m_inputDataType;
@@ -216,27 +242,32 @@ class QnnInferenceEngine {
   uint32_t m_graphConfigsInfoCount;
   Qnn_LogHandle_t m_logHandle         = nullptr;
   Qnn_BackendHandle_t m_backendHandle = nullptr;
-  inline static Qnn_DeviceHandle_t m_deviceHandle   = nullptr;
+  // INTENTIONAL process-wide shared handle.  `freeDevice()` is a no-op under
+  // AISW-149462 because per-engine release can invalidate concurrent models;
+  // process termination owns final reclamation.  See freeDevice() before
+  // changing this to per-engine state.
+  inline static Qnn_DeviceHandle_t m_deviceHandle = nullptr;
   RunTimeAppKeys m_runTimeAppKeys;
   uint64_t m_numMaxEvents = std::numeric_limits<uint64_t>::max();
   std::vector<qnn_wrapper_api::GraphInfo_t*> m_graphInfoPtrList;
   bool m_useMmap;
   ProfilingOption m_profilingOption;
 
-  // zw.
   uint32_t m_powerConfigId = 1;
+  std::vector<uint32_t> m_powerConfigIds;
+  bool m_isPerformanceInitialized{false};
   QnnHtpDevice_PerfInfrastructure_t m_perfInfra = {nullptr};
   bool m_runInCpu = true;
   bool m_isGpu = false;
 
   // issue#24
-  std::vector<std::vector<size_t>> m_inputShapes;
-  std::vector<std::string> m_inputDataType_s;
-  std::vector<std::vector<size_t>> m_outputShapes;
-  std::vector<std::string> m_outputDataType_s;
-  std::string m_graphName;
-  std::vector<std::string>  m_inputName;
-  std::vector<std::string>  m_outputName;
+  std::map<size_t, std::vector<std::vector<size_t>>> m_inputShapes;
+  std::map<size_t, std::vector<std::string>> m_inputDataType_s;
+  std::map<size_t, std::vector<std::vector<size_t>>> m_outputShapes;
+  std::map<size_t, std::vector<std::string>> m_outputDataType_s;
+  std::map<size_t, std::string> m_graphName;
+  std::map<size_t,  std::vector<std::string>> m_inputName;
+  std::map<size_t, std::vector<std::string>> m_outputName;
 
   std::string m_dlcPath;
   QnnSystemDlc_Handle_t m_dlcHandle = nullptr;
@@ -245,6 +276,20 @@ class QnnInferenceEngine {
   std::vector<Qnn_Tensor_t*> m_inputTensors;
   std::vector<Qnn_Tensor_t*> m_outputTensors;
   MultiCoreDeviceConfig_t m_multiCoreDeviceConfig = {};
+
+#ifdef __linux__
+  // issue#97: PID of the process that created this engine instance. Used to
+  // detect inherited instances in fork()ed children and skip teardown.
+  pid_t m_creatorPid{-1};
+#endif
+
+  /// Concurrent-safe shutdown guards. The first teardown result is retained
+  /// and returned by subsequent calls rather than being reported as success.
+  std::atomic<bool> m_shutdownStarted{false};
+  std::atomic<StatusCode> m_shutdownResult{StatusCode::FAILURE};
+  std::mutex m_shutdownMutex;
+  std::condition_variable m_shutdownCv;
+  bool m_shutdownComplete{false};
 };
 }  // namespace qnn_app
 }  // namespace tools
