@@ -109,7 +109,7 @@ MESSAGES: dict[str, str] = {
         "qai config setup 需要交互式终端；脚本场景请用 "
         "qai config provider add --type ... --api-key-stdin\n"
     ),
-    "cli.config.setup.welcome": "欢迎使用 QAIModelBuilder 配置向导。我将逐步帮你完成配置。\n\n",
+    "cli.config.setup.welcome": "欢迎使用 QAI Appbuilder 配置向导。我将逐步帮你完成配置。\n\n",
     "cli.config.setup.step1_header": "[1/2] 云端模型 Provider\n",
     "cli.config.setup.prompt.add_provider": "  你要添加云端 AI 模型吗？(用于 Chat / Model Builder Agent)",
     "cli.config.setup.prompt.add_another": "  还要添加另一个 provider 吗？",
@@ -246,7 +246,7 @@ MESSAGES: dict[str, str] = {
         "    /compact clear     清空压缩检查点（digest + ledger + 计数）\n"
         "\n"
         "  /reboot  (/r)\n"
-        "    重启 QAIModelBuilder 服务，重启完成后微信通道将自动重连。\n"
+        "    重启 QAI Appbuilder 服务，重启完成后微信通道将自动重连。\n"
         "\n"
         "\U0001f510 文件访问授权指令（FileGuard）：\n"
         "\n"
@@ -674,4 +674,8 @@ MESSAGES: dict[str, str] = {
     "chat.context_recovery.succeeded": "上下文已压缩（{before_tokens} \u2192 {after_tokens} tokens），你的消息已完整重新发送。较早的历史已被摘要，因此本次回复稍慢。",
     "chat.context_recovery.failed_no_room": "上下文已满且无法进一步压缩。请发送 /compact 手动压缩历史，或发送 /new 开启新会话继续 \u2014 你的消息没有丢失。",
     "chat.context_recovery.unavailable_mid_tool": "上下文在工具执行过程中被占满，这种情况无法自动压缩。等本轮结束后，请发送 /compact 压缩历史，或发送 /new 开启新会话继续。",
+    "service_release.aria2c.start_denied": "访问被拒绝,可能是安全模式拦截,请到 Settings > Security 把模式设为 Disabled 后重试",
+    "chat.local.context_overflow": "本地模型服务无法把本次请求放进模型的上下文（本次请求约 {est_tokens} tokens，服务已压缩到极限）。本轮工具调用累积的内容过多，请发送 /new 开启新会话，或把任务拆小后重试。服务原文：{detail}",
+    "chat.local.service_error": "本地模型服务返回了错误：{detail}",
+    "chat.empty_reply.after_retry": "\n\n_(模型连续两次返回了空回复，本轮已结束。本次请求约 {est_tokens} tokens（上一次模型实际收到 {last_prompt_tokens} tokens，上下文上限 {context_limit}）。可能是上下文已满或服务出错；请发送\"继续\"重试，或发送 /new 开启新会话。)_",
 }

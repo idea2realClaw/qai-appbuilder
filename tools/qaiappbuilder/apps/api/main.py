@@ -41,12 +41,16 @@ from fastapi import FastAPI
 
 from fastapi.middleware.cors import CORSMiddleware
 
-from interfaces.http.error_handlers import register_error_handlers
+from interfaces.http.error_handlers import (
+    add_unexpected_error_middleware,
+    register_error_handlers,
+)
 from interfaces.http.middleware import CsrfMiddleware, RequestContextMiddleware
 from interfaces.http.middleware.auth import AuthMiddleware
 from interfaces.http.middleware.canonical_host import CanonicalHostMiddleware
 from interfaces.http.middleware.locale import LocaleMiddleware
 from interfaces.http.routes.ai_coding import build_router as build_ai_coding_router
+from interfaces.http.routes.aihub import build_router as build_aihub_router
 from interfaces.http.routes.app_builder import build_router as build_app_builder_router
 from interfaces.http.routes.background_process import (
     build_router as build_background_process_router,
@@ -82,6 +86,10 @@ from interfaces.http.routes.gomaster_optimize import build_router as build_gomas
 from interfaces.http.routes.gallery_submit import build_router as build_gallery_submit_router
 from interfaces.http.routes.search_engines import build_router as build_search_engines_router
 from interfaces.http.routes.remote_deploy import build_router as build_remote_deploy_router
+from interfaces.http.routes.qairt_switch import build_router as build_qairt_switch_router
+from interfaces.http.routes.builder_env import build_router as build_builder_env_router
+from interfaces.http.routes.extensions import build_router as build_extensions_router
+from interfaces.http.routes.extension_routes import build_router as build_extension_routes_router
 from qai.platform.config import Settings, load_settings
 from qai.platform.logging import get_logger
 
@@ -258,6 +266,12 @@ def create_app(
     # API calls (fetch/XHR) and WebSocket upgrades are NOT redirected.
     app.add_middleware(CanonicalHostMiddleware)
 
+    # Outermost of all (registered after everything else): answer an unhandled exception
+    # with the 500 envelope itself instead of letting Starlette re-raise it after the
+    # handler ran (uvicorn then drops the connection and the client sometimes gets a
+    # connection reset instead of the 500).  See UnexpectedErrorMiddleware.
+    add_unexpected_error_middleware(app)
+
     # Mount routers — order is purely cosmetic (each router carries its own prefix).
     # SSO login endpoints registered first so /auth/login, /callback,
     # /auth/logout, /auth/signed-out, /api/auth/me are matched before the
@@ -288,11 +302,14 @@ def create_app(
     # degrades to in-memory-only.
     _set_qai_service_secret_store(container.secret_store)
     app.include_router(build_system_router(container=container))
+    app.include_router(build_qairt_switch_router(container=container))
+    app.include_router(build_builder_env_router(container=container))
     app.include_router(build_security_router(container=container))
     app.include_router(build_model_catalog_router(container=container))
     app.include_router(build_search_engines_router(container=container))
     app.include_router(build_chat_router(container=container))
     app.include_router(build_app_builder_router(container=container))
+    app.include_router(build_aihub_router(container=container))
     app.include_router(build_ai_coding_router(container=container))
     app.include_router(build_channels_router(container=container))
     app.include_router(build_user_prefs_router(container=container))
@@ -356,6 +373,9 @@ def create_app(
     # one to survive a refactor unnoticed.
     app.include_router(build_gallery_submit_router(container=container))
     app.include_router(build_remote_deploy_router(container=container))
+    app.include_router(build_extensions_router(container=container))
+    # Routes contributed by user extensions: /api/ext/<extension>/<path>.
+    app.include_router(build_extension_routes_router(container=container))
 
     # Chat image files + SPA static bundle (PR-074). Both must register
     # AFTER all API/WS routers so FastAPI matches /api/*, /openapi.json,

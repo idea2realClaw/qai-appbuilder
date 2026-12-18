@@ -85,7 +85,7 @@ hazard).
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from qai.chat.application.ports import (
@@ -102,7 +102,7 @@ from qai.platform.qgenie_user_agent import (
     is_qgenie_host,
 )
 from qai.chat.domain.model_profiles import get_model_profile
-from qai.chat.domain.stream_frame import StreamFrame
+from qai.chat.domain.stream_frame import StreamFrame, StreamFrameType
 from qai.chat.infrastructure.llm_stream import HttpOpenAICompatibleLLMStream
 from qai.platform.ids import IdGenerator
 from qai.platform.logging import get_logger
@@ -192,6 +192,39 @@ def _thought_signature_required(
     return _is_vertex_gemini_family(*model_ids)
 
 
+#: Qwen models whose thinking can be switched off per request (Qwen3 hybrid thinking). The thinking-only
+#: variants (QwQ / QVQ / "...-thinking") always reason and are excluded - same split as the
+#: ``qwen_reasoner`` / ``qwen`` families in ``qai.chat.domain.model_profiles``.
+_QWEN_RE = re.compile(r"qwen", re.I)
+_QWEN_THINKING_ONLY_RE = re.compile(r"qwq|qvq|qwen.*think", re.I)
+
+
+def is_qwen_thinking_switchable(*model_ids: str | None) -> bool:
+    """True when any id names a Qwen model whose thinking can be turned off."""
+    ids = [m for m in model_ids if m]
+    return any(_QWEN_RE.search(m) for m in ids) and not any(
+        _QWEN_THINKING_ONLY_RE.search(m) for m in ids
+    )
+
+
+def _qwen_thinking_disabled(
+    model_params: dict[str, Any] | None,
+    *model_ids: str | None,
+) -> bool:
+    """True when this request must switch Qwen thinking OFF.
+
+    Only an explicit ``params.thinking.enabled: false`` (the cloud-model panel's toggle) does it; absent,
+    thinking stays on (the model's own default). Ignored for non-Qwen / thinking-only models.
+    """
+    if not is_qwen_thinking_switchable(*model_ids):
+        return False
+    if isinstance(model_params, dict):
+        th = model_params.get("thinking")
+        if isinstance(th, dict) and th.get("enabled") is False:
+            return True
+    return False
+
+
 # QGenie's dual-bucket metering lives in the platform shared kernel
 # (``qai.platform.qgenie_user_agent``): the host gate, the stored-preference
 # read and the outbound UA are needed by callers in two bounded contexts
@@ -225,6 +258,8 @@ def _inject_family_sampling_defaults(
     *,
     model_id: str,
     is_local: bool,
+    explicit_params: dict[str, Any] | None = None,
+    family_overrides: dict[str, Any] | None = None,
 ) -> None:
     """Backfill the family **lock / default** sampling params in place.
 
@@ -266,6 +301,16 @@ def _inject_family_sampling_defaults(
     the helper **idempotent**: if the main agent already populated these top
     level keys, re-resolving with the same values is a no-op.
 
+    ``explicit_params`` / ``family_overrides`` (2026-11, external-skill
+    max_tokens bug, Q2): both are forwarded verbatim to
+    :func:`get_model_profile` as the per-model / per-family override layers
+    documented there. ``explicit_params`` is the resolved model's own catalog
+    ``params`` dict (the same one the caller already threads onto
+    ``extra["__model_params__"]`` for ``_build_payload``); ``family_overrides``
+    is the process-wide table loaded once from
+    ``config/model_family_overrides.json``. Neither does any I/O here — this
+    function stays a plain dict-in, dict-mutate-out helper.
+
     Local-model gate (parity with the prior sub-agent ``_is_local_model_hint``
     skip): local on-device models self-manage their generation window, so a
     cloud family ``max_tokens`` default (e.g. 4096) would mis-limit them — skip
@@ -278,7 +323,11 @@ def _inject_family_sampling_defaults(
         return
 
     try:
-        profile = get_model_profile(model_id or "")
+        profile = get_model_profile(
+            model_id or "",
+            explicit_params=explicit_params,
+            family_overrides=family_overrides,
+        )
     except Exception as exc:  # noqa: BLE001 — a profile lookup never breaks a turn
         _log.warning("chat.sampling_profile_failed", error=str(exc))
         return
@@ -312,6 +361,19 @@ def _inject_family_sampling_defaults(
     )
     if resolved_max_tokens is not None and resolved_max_tokens > 0:
         extra["max_tokens"] = resolved_max_tokens
+        # 2026-11: tell the transport how high a one-shot retry may raise
+        # ``max_tokens`` when a tool call is cut off by ``finish_reason=length``
+        # (see ``HttpOpenAICompatibleLLMStream._iter_with_tool_truncation_retry``).
+        # Adapter-internal ``__`` key (never sent on the wire). Absent when no
+        # ceiling is known -> the transport simply does not retry.
+        ceilings: list[int] = []
+        if profile.max_tokens_max is not None and profile.max_tokens_max > 0:
+            ceilings.append(int(profile.max_tokens_max))
+        explicit_max = _as_int(profile.explicit_overrides.get("max"))
+        if explicit_max is not None and explicit_max > 0:
+            ceilings.append(explicit_max)
+        if ceilings:
+            extra["__max_tokens_ceiling__"] = min(ceilings)
 
 
 class ProviderRoutingLLMStream:
@@ -345,6 +407,14 @@ class ProviderRoutingLLMStream:
       ``infrastructure`` module, so it is injected rather than imported).
       ``None`` keeps the legacy behaviour where local models also go through
       the cloud HTTP transport (used by tests that don't wire local routing).
+    * ``family_max_tokens_overrides`` — optional per-family ``max_tokens``
+      override table (keyed by family name from
+      ``qai.chat.domain.model_profiles``), loaded once at startup from
+      ``config/model_family_overrides.json`` by the DI composition root.
+      Forwarded to :func:`get_model_profile` on every routed request so an
+      operator can retune (or, via an explicit ``null`` default, disable)
+      a family's ``max_tokens`` default/ceiling without a code change
+      (2026-11, external-skill max_tokens bug).
 
     Satisfies :class:`LLMStreamPort`.
     """
@@ -362,6 +432,8 @@ class ProviderRoutingLLMStream:
         "_local_stream_factory",
         "_local_cache",
         "_query_stream_factory",
+        "_family_max_tokens_overrides",
+        "_persist_model_param",
     )
 
     def __init__(
@@ -379,7 +451,13 @@ class ProviderRoutingLLMStream:
         | None = None,
         query_stream_factory: Callable[[str], LLMStreamPort | None]
         | None = None,
+        family_max_tokens_overrides: dict[str, Any] | None = None,
+        persist_model_param: Callable[[str, str, Any], Awaitable[None]] | None = None,
     ) -> None:
+        # ``(display_model_id, param_name, value)`` -> write ``params[param_name]`` onto
+        # that model's saved config. Wired at the composition root so this layer
+        # never imports model_catalog; ``None`` keeps learning in-memory only.
+        self._persist_model_param = persist_model_param
         self._default = default_stream
         self._resolver = model_resolver
         self._ids = ids
@@ -405,6 +483,13 @@ class ProviderRoutingLLMStream:
         self._runtime_limit_store = runtime_limit_store
         self._local_stream_factory = local_stream_factory
         self._query_stream_factory = query_stream_factory
+        # 2026-11 (external-skill max_tokens bug, Q2): process-wide,
+        # read-once-at-startup family-name → {"max_tokens_default"/"max_tokens_max"}
+        # override table, loaded from config/model_family_overrides.json by
+        # the DI composition root (_chat_di.py). Plain dict — unlike
+        # ``runtime_limit_store`` this never mutates at runtime, so no
+        # Port/lock abstraction is needed.
+        self._family_max_tokens_overrides = family_max_tokens_overrides or {}
         # ``(base_url, api_key, model_id) -> HttpOpenAICompatibleLLMStream``.
         self._cache: dict[
             tuple[str, str, str], HttpOpenAICompatibleLLMStream
@@ -423,8 +508,35 @@ class ProviderRoutingLLMStream:
         self, request: LLMStreamRequest
     ) -> AsyncIterator[StreamFrame]:
         target, effective_request = await self._select_target(request)
-        async for frame in target.stream(effective_request):
-            yield frame
+        # Cloud / query-service / default-stream turns: forward frames
+        # untouched (unchanged pass-through). Only on-device turns need the
+        # terminal-frame ordering below.
+        _extra = getattr(effective_request, "extra", None)
+        if not (isinstance(_extra, dict) and _extra.get("__is_local_model__") is True):
+            async for frame in target.stream(effective_request):
+                yield frame
+            return
+        # Terminal-frame ordering (local-daemon correctness): the END frame is
+        # held back and forwarded only AFTER the inner stream has been closed.
+        # A local daemon serves ONE request at a time and the caller treats
+        # END as permission to start the next round -- letting END out while
+        # our HTTP response is still open had the next round open a second
+        # connection to a daemon that was not finished with the first.
+        terminal_frame: StreamFrame | None = None
+        _inner = target.stream(effective_request)
+        try:
+            async for frame in _inner:
+                if frame.frame_type is StreamFrameType.END:
+                    terminal_frame = frame
+                    break
+                yield frame
+        finally:
+            # ``await`` is legal here even while unwinding a GeneratorExit.
+            _aclose = getattr(_inner, "aclose", None)
+            if _aclose is not None:
+                await _aclose()
+        if terminal_frame is not None:
+            yield terminal_frame
 
     async def _select_target(
         self, request: LLMStreamRequest
@@ -520,6 +632,31 @@ class ProviderRoutingLLMStream:
         model_params = resolved.params if isinstance(resolved.params, dict) else None
         if model_params:
             merged_extra["__model_params__"] = model_params
+            # Per-model raw body fields (cloud-model panel "extra request params"),
+            # e.g. {"reasoning_effort": "none"}; merged onto the wire body.
+            _eb = model_params.get("extra_body")
+            if isinstance(_eb, dict) and _eb:
+                merged_extra["__extra_body__"] = dict(_eb)
+        # Let the transport write a learned per-model fix back to the saved config
+        # (fire-and-forget; a failure only means it is re-learned after a restart).
+        if (
+            self._persist_model_param is not None
+            and not resolved.is_local
+            and not (model_params or {}).get("tools_reasoning_effort_none")
+        ):
+            _persist = self._persist_model_param
+            _display_id = request.model_hint or resolved.model_id
+
+            def _on_effort_none_learned(
+                _p: Any = _persist, _m: str = _display_id
+            ) -> None:
+                import asyncio as _asyncio
+
+                _asyncio.get_running_loop().create_task(
+                    _p(_m, "tools_reasoning_effort_none", True)
+                )
+
+            merged_extra["__on_effort_none_learned__"] = _on_effort_none_learned
         # Vertex AI / Google Gemini thinking models need the pre-send history
         # flatten so a turn whose prior tool_calls lack a ``thought_signature``
         # does not 400. Decide via ``_thought_signature_required`` (SIG-FLATTEN-
@@ -532,6 +669,12 @@ class ProviderRoutingLLMStream:
             model_params, resolved.model_id, resolved.api_model_id
         ):
             merged_extra["__flatten_no_signature__"] = True
+        # Qwen3 hybrid thinking switched off for this model (cloud-model panel toggle,
+        # ``params.thinking.enabled: false``): the transport sends ``enable_thinking: false``.
+        if _qwen_thinking_disabled(
+            model_params, resolved.model_id, resolved.api_model_id
+        ):
+            merged_extra["__thinking_off__"] = True
         # QGenie meters each request into one of two independent quota buckets
         # and picks the bucket from the outbound ``User-Agent`` alone. Thread
         # the user's chosen bucket so the transport can set that header.
@@ -575,6 +718,8 @@ class ProviderRoutingLLMStream:
             merged_extra,
             model_id=target_model_hint or "",
             is_local=bool(resolved.is_local),
+            explicit_params=model_params,
+            family_overrides=self._family_max_tokens_overrides,
         )
         effective_request = LLMStreamRequest(
             conversation_id=request.conversation_id,

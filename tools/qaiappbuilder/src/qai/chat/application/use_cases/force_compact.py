@@ -38,9 +38,11 @@ from qai.chat.application.use_cases._streaming_helpers import (
     compute_turn_prefix_at_boundary as _compute_turn_prefix_at_boundary,
     rebuild_history_wire_messages,
 )
+from qai.platform.errors import PreconditionFailedError
 from qai.platform.logging import get_logger
 
 if TYPE_CHECKING:  # pragma: no cover
+    from qai.chat.application.ports import ModelContextWindowPort
     from qai.chat.application.use_cases._compaction_engine import (
         CompactionCheckpointEngine,
     )
@@ -106,20 +108,37 @@ class ForceCompactChatUseCase:
         *,
         conversations: ConversationRepositoryPort,
         compaction_engine: "CompactionCheckpointEngine",
+        context_windows: "ModelContextWindowPort | None" = None,
     ) -> None:
         self._conversations = conversations
         self._compaction_engine = compaction_engine
+        self._context_windows = context_windows
 
     async def execute(
         self, request: ForceCompactChatInput,
     ) -> ForceCompactChatResult:
+        # Client-side compaction is OFF for on-device models
+        # (``CompactionCheckpointEngine.maybe_compress`` short-circuits on a
+        # ``local::`` hint). An explicit ``/compact`` must therefore FAIL
+        # loudly rather than run a pass that cannot compact anything and
+        # report "0 saved" as success.
+        if (request.model_id or "").startswith("local::"):
+            raise PreconditionFailedError(
+                "chat.compact_local_model_disabled",
+                "Context compaction is disabled for local models.",
+            )
         if request.budget_tokens <= 0:
             raise InvalidContextSizeError(
                 f"budget_tokens must be > 0, got {request.budget_tokens}",
             )
         budget = request.budget_tokens
         if request.model_id:
-            budget = get_context_limit(request.model_id)
+            if self._context_windows is not None:
+                budget = await self._context_windows.context_window(
+                    request.model_id, None,
+                )
+            else:
+                budget = get_context_limit(request.model_id)
 
         conv = await self._conversations.get(request.conversation_id)
         raw_messages = getattr(conv, "messages", None) or ()
@@ -264,7 +283,7 @@ class ForceCompactChatUseCase:
             # GAIN into overhead, making the badge numerator go backwards.
             wire_anchor_index=new_anchor_index,
         )
-        _log.info(
+        _log.debug(
             "chat.compaction.overhead_estimate",
             conversation_id=conv.id.value,
             wire_estimate_before=sent_wire_estimate,

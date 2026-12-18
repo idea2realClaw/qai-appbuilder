@@ -67,6 +67,8 @@ from qai.chat.application.use_cases._workspace_context import (
 from qai.chat.application.use_cases._long_term_memory import (
     MEMORY_BLOCK_EXTRA_KEY,
     PERSONA_IDENTITY_EXTRA_KEY,
+    USER_DISPLAY_NAME_EXTRA_KEY,
+    render_user_name_block,
 )
 from qai.chat.domain.template_i18n import (
     normalize_ui_language as _domain_normalize_ui_language,
@@ -649,6 +651,8 @@ _FEATURE_DISPLAY_NAMES: dict[str, str] = {
     "ppt": "PPT 生成",
     "translate": "翻译",
     "gomaster": "GoMaster 模型优化",
+    "aihub-device": "AI Hub 设备编译",
+    "aihub_device": "AI Hub 设备编译",
 }
 
 _FEATURE_DISPLAY_NAMES_EN: dict[str, str] = {
@@ -664,6 +668,8 @@ _FEATURE_DISPLAY_NAMES_EN: dict[str, str] = {
     "ppt": "PPT Generation",
     "translate": "Translation",
     "gomaster": "GoMaster Model Optimization",
+    "aihub-device": "AI Hub Device Compilation",
+    "aihub_device": "AI Hub Device Compilation",
 }
 
 _FEATURE_DISPLAY_NAMES_ZH_TW: dict[str, str] = {
@@ -679,6 +685,8 @@ _FEATURE_DISPLAY_NAMES_ZH_TW: dict[str, str] = {
     "ppt": "PPT 生成",
     "translate": "翻譯",
     "gomaster": "GoMaster 模型最佳化",
+    "aihub-device": "AI Hub 裝置編譯",
+    "aihub_device": "AI Hub 裝置編譯",
 }
 
 
@@ -852,93 +860,125 @@ _MODEL_BUILD_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 # ---------------------------------------------------------------------------
-# AI-Hub routing patterns (2026-06; repurposed 2026-07)
+# AI Hub intent routing
 # ---------------------------------------------------------------------------
-#
-# Strong signal: if the user message mentions Qualcomm **AI Hub** (or its
-# pre-built-package terminology), the intent is "download a pre-exported
-# package from AI Hub and run it" — that is the ``model-hub`` skill's job (the
-# promoted former ``aihub-model-run``), NOT model-builder (which converts /
-# re-quantizes CUSTOM ONNX/PyTorch models). When ANY of these matches,
-# ``_auto_detect_tool_mode`` routes to ``"model-hub"`` (2026-07) so the toolbar
-# flips to the dedicated mode. Historically (before ``model-hub`` was a
-# first-class mode) this was a pure VETO that returned ``None``; it still vetoes
-# model-builder promotion — an AI-Hub request never resolves to ``model_build``.
-#
-# Matching tolerates hyphen / space / no-separator variants and is
-# case-insensitive (e.g. "AI Hub" / "AI-Hub" / "AIHub"; "pre-exported" /
-# "pre exported" / "preexported"). Chinese pre-built terms are included too.
-_AIHUB_VETO_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # "AI Hub" / "AI-Hub" / "AIHub" (case-insensitive; optional sep).
-    re.compile(r"(?<![A-Za-z0-9_])ai[\s\-]?hub", re.IGNORECASE),
-    # "qai_hub" / "qai-hub" / "qaihub" (the AI Hub python package / CLI).
-    re.compile(r"(?<![A-Za-z0-9_])qai[\s_\-]?hub", re.IGNORECASE),
-    # Pre-built-package terminology (EN): pre-exported / pre-compiled /
-    # pre-built — tolerate hyphen / space / no separator.
+# These routes deliberately share vocabulary, so evaluation order is part of
+# the contract: cloud compile/profile/upload, then pre-built download/run, then
+# an AI Hub mention veto, and only then local model conversion.
+_AIHUB_DEVICE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Natural noun order puts model qualifiers between the operation and
+    # "AI Hub" (for example, "compile an AI Hub model"). Keep the scan
+    # within one short clause so an unrelated later mention does not route it.
     re.compile(
-        r"(?<![A-Za-z0-9_])pre[\s\-]?(export|exported|compile|compiled|built|build)"
+        r"(?:compile|profile)\b[^.!?;\n]{0,60}?"
+        r"(?:qualcomm\s+)?ai[\s\-]?hub\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"upload\s+(?:my\s+)?(?:model\s+)?to\s+(?:qualcomm\s+)?ai[\s\-]?hub",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"ai[\s\-]?hub\s+(?:device|devices|compile|compilation|profile|profiling)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:list|show|which|get).{0,20}ai[\s\-]?hub.{0,12}devices?", re.IGNORECASE),
+    re.compile(r"without\s+(?:hardware|a\s+device|physical\s+devices?)", re.IGNORECASE),
+    re.compile(r"cloud\s+(?:device|profiling|compilation|compile|profile)", re.IGNORECASE),
+    re.compile(
+        r"(?:compile|profile)\s+(?:my\s+)?(?:model\s+)?(?:for|on)\s+"
+        r"(?:snapdragon|samsung\s+galaxy|qualcomm|pixel|sm\d+|qcs|qrb|device)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:上传|编译|分析|性能测试).{0,20}(?:AI[\s\-]?Hub|云端|云设备)", re.IGNORECASE),
+    re.compile(r"(?:AI[\s\-]?Hub|云端).{0,20}(?:上传|编译|分析|性能测试|设备列表)", re.IGNORECASE),
+)
+
+_AIHUB_DOWNLOAD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"download\s+[^.\n]{0,60}?pre[-\s]?(?:built|compiled)\s+package",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"download\s+[^.\n]{0,60}?(?:from|via)\s+(?:qualcomm\s+)?ai[\s\-]?hub",
+        re.IGNORECASE,
+    ),
+    re.compile(r"download\s+(?:a\s+)?pre[-\s]?(?:built|compiled)\s+package", re.IGNORECASE),
+    re.compile(r"pre[-\s]?(?:built|compiled)\s+package", re.IGNORECASE),
+    re.compile(r"(?:download|get|run)\s+(?:the\s+)?ai[\s\-]?hub\s+model", re.IGNORECASE),
+    re.compile(
+        r"从\s*(?:qualcomm\s*)?ai[\s\-]?hub\s*上?\s*下载"
+        r"|下载\s*(?:qualcomm\s*)?ai[\s\-]?hub",
+        re.IGNORECASE,
+    ),
+    re.compile(r"预\s?(?:编译|导出|构建)包|预打包"),
+    re.compile(r"(?<![A-Za-z0-9_])voice[\s_\-]?ai(?![A-Za-z0-9_])", re.IGNORECASE),
+)
+
+_AIHUB_MENTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?<![A-Za-z0-9_])ai[\s\-]?hub", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9_])qai[\s_\-]?hub", re.IGNORECASE),
+    re.compile(
+        r"(?<![A-Za-z0-9_])pre[\s\-]?(?:export|exported|compile|compiled|built|build)"
         r"(?![A-Za-z0-9_])",
         re.IGNORECASE,
     ),
-    # AI Hub package format names. NOTE: only ``VOICE_AI`` is kept as a veto
-    # signal — model-builder never produces VOICE_AI, so it's AI-Hub-exclusive.
-    # ``QNN_CONTEXT_BINARY`` / "qnn context binary" is intentionally NOT a veto
-    # word: model-builder ALSO generates QNN context binaries, so "export my
-    # model to qnn context binary" is a legit model-builder request that must
-    # still be detected. AI-Hub packages that use that format are already
-    # caught by the "AI Hub" / "pre-exported" veto words alongside it.
     re.compile(r"(?<![A-Za-z0-9_])voice[\s_\-]?ai(?![A-Za-z0-9_])", re.IGNORECASE),
-    # Pre-built-package terminology (CN): 预编译 / 预导出 / 预构建 / 预打包 /
-    # 预编译包 etc. ("预" + build/export verb).
-    re.compile(r"预[\s]?(编译|导出|构建|打包)"),
-    # "端侧预导出" style phrasing seen in prompts.
-    re.compile(r"预导出包|预编译包|端侧预导出"),
+    re.compile(r"预\s?(?:编译|导出|构建|打包)"),
+)
+
+_LOCAL_COMPILE_SIGNALS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(signal, re.IGNORECASE)
+    for signal in (
+        r"(?:i\s+)?(?:have|got|own)\s+(?:the\s+)?(?:device|hardware)",
+        r"(?:compile|profile)\s+(?:locally|on\s+this\s+device|on\s+my\s+device)",
+        r"(?:compile|profile)\b[^.!?;\n]{0,40}\blocally\b",
+        r"for\s+(?:my\s+)?(?:local|this)\s+device",
+        r"on\s+my\s+local\s+device",
+        r"local\s+(?:device|compilation|profiling)",
+        r"(?:本地|本机|我的设备|手头的设备).{0,16}(?:编译|转换|分析|部署)",
+    )
 )
 
 
+def _has_local_compile_signal(user_message: str) -> bool:
+    return any(pattern.search(user_message) for pattern in _LOCAL_COMPILE_SIGNALS)
+
+
+def _is_aihub_device_request(user_message: str) -> bool:
+    """Return whether this is a hosted AI Hub device operation."""
+    return not _has_local_compile_signal(user_message) and any(
+        pattern.search(user_message) for pattern in _AIHUB_DEVICE_PATTERNS
+    )
+
+
 def _is_aihub_request(user_message: str) -> bool:
-    """True when the message clearly targets Qualcomm AI Hub pre-built packages.
+    """Return whether this requests an AI Hub pre-built package."""
+    return any(pattern.search(user_message) for pattern in _AIHUB_DOWNLOAD_PATTERNS)
 
-    Used to route model-build auto-detection: such requests belong to the
-    ``model-hub`` skill (promoted former ``aihub-model-run``), not
-    model-builder.
-    """
-    return any(p.search(user_message) for p in _AIHUB_VETO_PATTERNS)
 
+def _is_aihub_mention(user_message: str) -> bool:
+    return any(pattern.search(user_message) for pattern in _AIHUB_MENTION_PATTERNS)
 
 
 def _auto_detect_tool_mode(user_message: str) -> str | None:
-    """Return ``"model_build"`` when *user_message* matches a build pattern.
+    """Select the most specific model workflow implied by ``user_message``.
 
-    Mirrors V1 ``backend/chat_handler.py:_auto_detect_tool_mode``
-    (lines 122-155) by walking the same six-pattern table, but operates
-    on a single pre-extracted string instead of a ``messages`` list —
-    the caller (``streaming.py``) already lifts the latest user message
-    out of the multi-modal payload before invoking the builder.
-
-    The caller uses this to force-promote ``effective_tool_mode`` so the
-    frontend receives a ``tool_mode_changed`` SSE frame to flip the
-    toolbar — even when the user forgot to switch mode in the UI.
-
-    AI-Hub routing (2026-07): when the message clearly targets Qualcomm AI
-    Hub pre-built packages (see ``_AIHUB_VETO_PATTERNS``), this returns
-    ``"model-hub"`` — downloading a pre-exported package from AI Hub is the
-    job of the ``model-hub`` skill (the promoted ``aihub-model-run``), NOT
-    model-builder (which converts / re-quantizes CUSTOM ONNX/PyTorch
-    models). Previously this branch returned ``None`` (a pure veto) because
-    there was no dedicated AI-Hub tool mode; now that ``model-hub`` is a
-    first-class feature mode, we route to it so the toolbar flips to the
-    right mode. The build-pattern veto still holds: an AI-Hub request never
-    promotes to model-builder even if a build verb also matches.
-
-    Returns ``None`` when *user_message* is falsy or no pattern matches.
+    Hosted compile/profile/upload wins over overlapping package and conversion
+    terms. Explicit package downloads remain ``model-hub``. Other AI Hub
+    mentions veto accidental ``model_build`` promotion unless the user clearly
+    asks for local hardware work.
     """
     if not user_message:
         return None
-    # AI-Hub download/pre-built requests route to the dedicated ``model-hub``
-    # mode (never model-builder — they belong to the promoted aihub skill).
+    if _is_aihub_device_request(user_message):
+        return "aihub-device"
     if _is_aihub_request(user_message):
         return "model-hub"
+    if _is_aihub_mention(user_message) and not _has_local_compile_signal(user_message):
+        return None
+    if _has_local_compile_signal(user_message):
+        return "model_build"
     for pattern in _MODEL_BUILD_PATTERNS:
         if pattern.search(user_message):
             return "model_build"
@@ -1183,7 +1223,7 @@ def _log_prompt_fingerprint(
     branch that produced it (the branches assemble DIFFERENT text, so mixing
     their digests would look like instability).
     """
-    _log.info(
+    _log.debug(
         "chat.diag.system_prompt_fingerprint",
         branch=branch,
         prompt_chars=len(prompt),
@@ -1202,12 +1242,61 @@ def _log_prompt_sections(parts: list[str]) -> None:
     chars — cheap enough for the send path, and no section TEXT is recorded.
     """
     kept = [p for p in parts if p.strip()]
-    _log.info(
+    _log.debug(
         "chat.diag.system_prompt_sections",
         section_count=len(kept),
         section_chars=[len(p) for p in kept],
         section_digests=[_short_digest(p, width=8) for p in kept],
     )
+
+
+def build_sub_agent_skills_block(
+    rows: "list[tuple[str, str, str]] | tuple[tuple[str, str, str], ...]",
+) -> str:
+    """Render a concise skill catalog block for a GENERAL sub-agent.
+
+    ``rows`` is ``(name, use_for, path)`` triples. Sub-agents have no
+    ``skill`` tool (``agent_tool.py`` builds a reduced schema list), so the
+    instruction tells them to ``read`` the SKILL.md directly instead of
+    reusing the main-agent ``skill_rule`` wording, which names the ``skill``
+    tool. Empty ``rows`` -> ``""`` so callers never append a hollow heading.
+
+    The heading contains the word "Skills" so GenieAPIService's existing
+    section-filter rules can target/exclude it without introducing a new
+    keyword to track.
+    """
+    if not rows:
+        return ""
+    import html as _html
+
+    lines = [
+        "## Available Skills (NOT tools)",
+        "\u26a0\ufe0f CRITICAL: Every <location> path below is an EXISTING "
+        "LOCAL FILE on this machine's disk \u2014 NOT a remote repository.",
+        "NEVER run `git clone`, `pip install`, `pip download`, or any "
+        "package-manager/network command to fetch \"model-hub\", "
+        "\"model-builder\", \"QAI-Model-Builder\", or any similarly-named "
+        "project.",
+        "Any such attempt WILL FAIL and waste significant time. The ONLY "
+        "correct action is to call `read` directly on the given <location> "
+        "path.",
+        "To use a skill: call `read` on its SKILL.md <location> first, then "
+        "follow it strictly. Never call a skill name as a tool.",
+        "<available_skills>",
+    ]
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) != 3:
+            continue
+        name, use_for, path = row
+        lines.append("  <skill>")
+        lines.append(f"    <name>{_html.escape(str(name))}</name>")
+        lines.append(
+            f"    <description>{_html.escape(str(use_for))}</description>"
+        )
+        lines.append(f"    <location>{_html.escape(str(path))}</location>")
+        lines.append("  </skill>")
+    lines.append("</available_skills>")
+    return "\n".join(lines)
 
 # ---------------------------------------------------------------------------
 # StaticSystemPromptBuilder — offline / test fallback
@@ -1460,6 +1549,17 @@ class RichSystemPromptBuilder(SystemPromptBuilderPort):
         block = (extra or {}).get(MEMORY_BLOCK_EXTRA_KEY)
         return block if isinstance(block, str) and block.strip() else ""
 
+    @staticmethod
+    def _maybe_user_name_block(extra: dict[str, Any]) -> str:
+        """``## User`` section with the signed-in user's name, if the use case set one.
+
+        Independent of the persona block, so it is still added when ``memory/``
+        is absent (the installed build does not ship it). Empty when nobody is
+        signed in / SSO is off, which keeps "do not address the user by name".
+        """
+        name = (extra or {}).get(USER_DISPLAY_NAME_EXTRA_KEY)
+        return render_user_name_block(name) if isinstance(name, str) else ""
+
     def _effective_identity(self, extra: dict[str, Any]) -> str:
         """Identity intro to use: IDENTITY.md override, else the default.
 
@@ -1492,7 +1592,11 @@ class RichSystemPromptBuilder(SystemPromptBuilderPort):
         # ``_MODEL_BUILD_FALLBACK`` text already instructs the model to read
         # the model-builder SKILL.md on demand when the request truly needs it.
         auto_detected = False
-        if not effective_mode and self.auto_detect_model_build:
+        # A selected user-extension mode (``active_extensions``) is a mode the
+        # user chose, exclusive with the built-in ones: never auto-classify it
+        # (e.g. "QAIRT setup" inside Qualcomm Skill Manager is not a model-build turn).
+        extension_mode = bool(extra.get("active_extensions"))
+        if not effective_mode and self.auto_detect_model_build and not extension_mode:
             latest = extra.get("latest_user_message")
             if isinstance(latest, str):
                 detected = _auto_detect_tool_mode(latest)
@@ -1525,12 +1629,10 @@ class RichSystemPromptBuilder(SystemPromptBuilderPort):
         skill_text = self._resolve_str(extra, "skill_content", self.skill_content)
         tools_text = self._resolve_str(extra, "tools_xml", self.tools_xml)
 
-        # ── Auto-detected model-build intent: flip the toolbar but do NOT
-        # inject the full SKILL. Build the lightweight DEFAULT prompt (catalog
-        # summary + _MODEL_BUILD_FALLBACK text that points the model at the
-        # model-builder SKILL.md to read on demand), yet return the detected
-        # mode so the frontend still receives the tool_mode_changed SSE frame.
-        if auto_detected:
+        # Auto-detected model-build/model-hub intents retain the lightweight
+        # default prompt. AI Hub device detection instead falls through to the
+        # canonical feature branch so its cloud workflow skill is available.
+        if auto_detected and effective_mode != "aihub-device":
             prompt = self._build_default_prompt(
                 tools_text=tools_text,
                 extra=extra,
@@ -1706,6 +1808,9 @@ class RichSystemPromptBuilder(SystemPromptBuilderPort):
         _ltm_block = self._maybe_long_term_memory_block(extra)
         if _ltm_block:
             feature_parts.append(_ltm_block)
+        _user_block = self._maybe_user_name_block(extra)
+        if _user_block:
+            feature_parts.append(_user_block)
 
         if tools_text:
             feature_parts.append(tools_text)
@@ -1870,6 +1975,9 @@ class RichSystemPromptBuilder(SystemPromptBuilderPort):
         _ltm_block = self._maybe_long_term_memory_block(extra)
         if _ltm_block:
             parts.append(_ltm_block)
+        _user_block = self._maybe_user_name_block(extra)
+        if _user_block:
+            parts.append(_user_block)
 
         # Append tools section if available.
         if tools_text:
@@ -1914,7 +2022,7 @@ class RichSystemPromptBuilder(SystemPromptBuilderPort):
         duplicated the authoritative ``payload["tools"]`` array.)
 
         ``skip_identity=True`` (discussion-mode opt-in, §3.1): omits the
-        QAI ModelBuilder identity intro + working principles +
+        QAI Appbuilder identity intro + working principles +
         ``default_instructions`` + ``_MODEL_BUILD_FALLBACK`` routing block
         (those tell the model *it is QAI* — wrong for a user-defined
         discussion role). All knowledge sections (skill_rule /
@@ -1923,7 +2031,7 @@ class RichSystemPromptBuilder(SystemPromptBuilderPort):
         parts: list[str] = []
 
         # 1. identity_intro (skipped for discussion speakers — they are
-        # user-defined roles, NOT QAI ModelBuilder; framing + persona via
+        # user-defined roles, NOT QAI Appbuilder; framing + persona via
         # ``extra["persona"]`` carry the speaker's identity instead).
         if not skip_identity:
             parts.append(self._effective_identity(extra))
@@ -1936,7 +2044,7 @@ class RichSystemPromptBuilder(SystemPromptBuilderPort):
             parts.append(_AGENT_PRINCIPLES)
 
             # V1 parity (config/service_config.json system_prompts.identity_intro
-            # = "You are QAI ModelBuilder, a personal AI assistant running on
+            # = "You are QAI Appbuilder, a personal AI assistant running on
             # Windows 11.\n\n" — nothing more): V1's DEFAULT cloud prompt goes
             # straight from identity to the model-build fallback. The extra
             # "Help the user with their questions about AI model building…"
@@ -2049,6 +2157,9 @@ class RichSystemPromptBuilder(SystemPromptBuilderPort):
         _ltm_block = self._maybe_long_term_memory_block(extra)
         if _ltm_block:
             parts.append(_ltm_block)
+        _user_block = self._maybe_user_name_block(extra)
+        if _user_block:
+            parts.append(_user_block)
 
         # 5. Skill Catalog (structured listing)
         if catalog_rows:
@@ -2087,6 +2198,7 @@ class RichSystemPromptBuilder(SystemPromptBuilderPort):
         workspace_context_files: (
             "list[tuple[str, str]] | tuple[tuple[str, str], ...] | None"
         ) = None,
+        skills_block: str | None = None,
     ) -> str:
         """Assemble the sub-agent's CONCISE (default) system prompt.
 
@@ -2113,6 +2225,12 @@ class RichSystemPromptBuilder(SystemPromptBuilderPort):
         3. ``+ _build_python_env_context()`` ONLY when ``has_exec_tools`` (the
            run advertises exec / background_process);
         4. ``+ MERMAID_GUIDANCE`` (always);
+        4b. ``+ skills_block`` when the caller rendered one
+            (:func:`build_sub_agent_skills_block`) -- a sub-agent never told
+            which SKILLs exist re-derives from scratch what a SKILL.md already
+            specifies. Appended AFTER the always-on guidance and BEFORE the
+            workspace blocks so an empty / absent block leaves the prior
+            output byte-for-byte unchanged;
         5. ``+ _build_workspace_context(ws)`` when a workspace root resolved;
         6. ``+`` each pre-resolved workspace project-context block
            (``AGENTS.md`` / ``CLAUDE.md``) — CLOUD-only, so the caller passes
@@ -2139,6 +2257,8 @@ class RichSystemPromptBuilder(SystemPromptBuilderPort):
             system_text = f"{system_text}\n\n{_build_python_env_context()}"
         system_text = f"{system_text}\n\n{MERMAID_GUIDANCE}"
         system_text = f"{system_text}\n\n{_build_datetime_context()}"
+        if skills_block:
+            system_text = f"{system_text}\n\n{skills_block}"
         ws = (workspace_root or "").strip()
         if not ws:
             return system_text

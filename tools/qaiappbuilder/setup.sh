@@ -4,20 +4,44 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # ---------------------------------------------------------------------
 # setup.sh — Ubuntu 一键初始化（x86_64 & aarch64）
-# Usage: bash setup.sh [--no-frontend]
+# Usage: bash setup.sh [--frontend | --no-frontend]
 #
 # Idempotent: safe to run multiple times; only fills in what is missing.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-NO_FRONTEND=0
+# Frontend mode: auto (default) | force | skip.
+#   auto  - build frontend/dist only when it is missing (a release package
+#           ships it prebuilt, so no Node/pnpm is needed on the user's box).
+#   force - always (re)build, even if frontend/dist exists.
+#   skip  - never touch the frontend.
+FRONTEND_MODE=auto
 
 # ---------------------------------------------------------------------------
 # Parse arguments
 # ---------------------------------------------------------------------------
 for arg in "$@"; do
   case "$arg" in
-    --no-frontend) NO_FRONTEND=1 ;;
+    --frontend)    FRONTEND_MODE=force ;;
+    --no-frontend) FRONTEND_MODE=skip ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: bash setup.sh [--frontend | --no-frontend]
+
+Set up QAI Appbuilder on Linux.
+
+The web UI (frontend/dist) is normally shipped prebuilt in the release
+package; in that case it is used as is and Node.js/pnpm are not needed. When
+frontend/dist is missing (e.g. a git checkout), setup.sh bootstraps
+project-local Node/pnpm and builds it.
+
+Options:
+  --frontend     Always rebuild frontend/dist, even if it already exists
+  --no-frontend  Never build the frontend (backend only)
+  -h, --help     Show this help and exit
+EOF
+      exit 0
+      ;;
     *) echo "Unknown argument: $arg" >&2; exit 1 ;;
   esac
 done
@@ -37,12 +61,26 @@ detect_arch() {
   esac
 }
 
-# Version number from "X.Y.Z ..." style output
-version_major() { echo "$1" | grep -oE '[0-9]+' | head -1; }
-
 # ---------------------------------------------------------------------------
 # Step 01 — Python 3.12
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Frontend: is a usable prebuilt bundle already here?
+# ---------------------------------------------------------------------------
+# A bundle counts as usable when index.html exists and assets/ is non-empty.
+FRONTEND_PREBUILT=0
+if [[ -f "$REPO_ROOT/frontend/dist/index.html" ]] \
+   && [[ -n "$(ls -A "$REPO_ROOT/frontend/dist/assets" 2>/dev/null)" ]]; then
+  FRONTEND_PREBUILT=1
+fi
+# FRONTEND=1 -> run Steps 02/03/08/09 (Node/pnpm bootstrap, install, build).
+FRONTEND=0
+case "$FRONTEND_MODE" in
+  force) FRONTEND=1 ;;
+  auto)  [[ "$FRONTEND_PREBUILT" -eq 1 ]] || FRONTEND=1 ;;
+  skip)  FRONTEND=0 ;;
+esac
+
 info "Step 01: checking Python 3.12..."
 if ! command -v python3.12 &>/dev/null; then
   error "python3.12 not found.
@@ -54,37 +92,23 @@ PYTHON=$(command -v python3.12)
 info "  found: $($PYTHON --version)"
 
 # ---------------------------------------------------------------------------
-# Step 02 — Node.js >= 22
+# Steps 02/03 — project-local Node.js >= 22 and pnpm >= 9
 # ---------------------------------------------------------------------------
-if [[ "$NO_FRONTEND" -eq 0 ]]; then
-  info "Step 02: checking Node.js >= 22..."
-  if ! command -v node &>/dev/null; then
-    error "node not found.
-  Install with (replace 'amd64' with 'arm64' for aarch64):
-    curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
-    sudo apt install -y nodejs
-  Or use nvm: curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash
-             nvm install 22"
+if [[ "$FRONTEND" -eq 1 ]]; then
+  info "Steps 02/03: bootstrapping project-local Node.js >= 22 and pnpm >= 9..."
+  NODE_BOOTSTRAP="$REPO_ROOT/scripts/setup/node_bootstrap.sh"
+  if [[ ! -f "$NODE_BOOTSTRAP" ]]; then
+    error "Node bootstrap helper not found: $NODE_BOOTSTRAP"
   fi
-  NODE_MAJOR=$(version_major "$(node --version)")
-  if [[ "$NODE_MAJOR" -lt 22 ]]; then
-    error "Node.js >= 22 required (found $(node --version)). Please upgrade."
-  fi
-  info "  found: $(node --version)"
-
-  # Step 03 — pnpm >= 9
-  info "Step 03: checking pnpm >= 9..."
-  if ! command -v pnpm &>/dev/null; then
-    error "pnpm not found.
-  Install with: npm install -g pnpm"
-  fi
-  PNPM_MAJOR=$(version_major "$(pnpm --version)")
-  if [[ "$PNPM_MAJOR" -lt 9 ]]; then
-    error "pnpm >= 9 required (found $(pnpm --version)). Run: npm install -g pnpm"
-  fi
+  export REPO_ROOT
+  # shellcheck source=scripts/setup/node_bootstrap.sh
+  source "$NODE_BOOTSTRAP"
+  info "  found: Node.js $(node --version)"
   info "  found: pnpm $(pnpm --version)"
+elif [[ "$FRONTEND_MODE" == "skip" ]]; then
+  info "Steps 02/03: frontend skipped (--no-frontend)"
 else
-  info "Step 02/03: skipped (--no-frontend)"
+  info "Steps 02/03: prebuilt frontend/dist found, Node.js/pnpm not needed"
 fi
 
 # ---------------------------------------------------------------------------
@@ -133,7 +157,7 @@ if [[ "$OS_TYPE" == "linux" && "$ARCH" == "aarch64" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Step 04c — qcom-fastrpc1 package & libcdsprpc.so symlink (Linux aarch64)
+# Step 04c — FastRPC package (qcom-fastrpc1 or fastrpc) & libcdsprpc.so (Linux aarch64)
 # ---------------------------------------------------------------------------
 # HTP/NPU inference requires libcdsprpc.so (unversioned) to be resolvable
 # via dlopen() by the QNN HTP backend (libQnnHtp.so). The qcom-fastrpc1
@@ -141,50 +165,64 @@ fi
 # file (e.g. libcdsprpc.so.1 -> libcdsprpc.so.1.0.0) and does NOT create
 # the unversioned symlink that dlopen("libcdsprpc.so") needs. This is a
 # known OS-packaging defect — unrelated to the QAIRT SDK version or the
-# QAI AppBuilder code — affecting every QCS8300 (and similar Qualcomm IoT)
+# QAI Appbuilder code — affecting every QCS8300 (and similar Qualcomm IoT)
 # board that uses this package. Detect + auto-install + auto-fix here so
 # every new board hits this exactly once, during setup.
 if [[ "$OS_TYPE" == "linux" && "$ARCH" == "aarch64" ]]; then
-  info "Step 04c: checking qcom-fastrpc1 package & libcdsprpc.so symlink..."
+  info "Step 04c: checking FastRPC package & libcdsprpc.so..."
 
-  if dpkg -s qcom-fastrpc1 &>/dev/null; then
-    info "  qcom-fastrpc1 already installed ($(dpkg -s qcom-fastrpc1 | grep -m1 '^Version:' | awk '{print $2}'))"
-  else
-    error "qcom-fastrpc1 is not installed. This package provides libcdsprpc.so,
-  which is required for HTP/NPU inference (dlopen'd by libQnnHtp.so). Without
-  it, HTP inference and context-binary generation will fail with:
-    [ERROR] Failed in loading stub: libcdsprpc.so: cannot open shared object file
-  Install it manually, then re-run setup.sh:
-    sudo apt update && sudo apt install -y qcom-fastrpc1"
+  # Package names differ between images: the Ubuntu/Debian image ships
+  # "qcom-fastrpc1"; Qualcomm IoT images (e.g. IQ10) ship "fastrpc". Accept either.
+  _FASTRPC_PKG=""
+  for _p in qcom-fastrpc1 fastrpc; do
+    if dpkg -s "$_p" &>/dev/null; then _FASTRPC_PKG="$_p"; break; fi
+  done
+  if [[ -n "$_FASTRPC_PKG" ]]; then
+    _FASTRPC_VER="$(dpkg-query -W -f='${Version}' "$_FASTRPC_PKG" 2>/dev/null || true)"
+    info "  FastRPC package installed: $_FASTRPC_PKG (${_FASTRPC_VER:-unknown})"
   fi
 
-  # Known defect: the package ships libcdsprpc.so.<N> but not the
-  # unversioned libcdsprpc.so symlink. Detect + fix.
-  _FASTRPC_LIBDIR="/usr/lib/aarch64-linux-gnu"
-  _CDSPRPC_UNVERSIONED="$_FASTRPC_LIBDIR/libcdsprpc.so"
-  if [[ -e "$_CDSPRPC_UNVERSIONED" ]]; then
-    info "  libcdsprpc.so symlink already present: $_CDSPRPC_UNVERSIONED"
+  # What actually matters is that dlopen("libcdsprpc.so") can resolve.
+  # Check the loader cache first; the library may live in /usr/lib or
+  # /usr/lib/aarch64-linux-gnu depending on the image.
+  # NOTE: capture into a variable instead of "ldconfig | grep -q": under
+  # "set -o pipefail", grep -q exiting early can SIGPIPE ldconfig and make the
+  # pipeline report failure intermittently.
+  _LDC_OUT="$(ldconfig -p 2>/dev/null || true)"
+  _CDSPRPC_LDC="$(printf '%s\n' "$_LDC_OUT" | grep -E '[[:space:]]libcdsprpc\.so[[:space:]]' | head -n1 | awk '{print $NF}' || true)"
+  if [[ -n "$_CDSPRPC_LDC" ]]; then
+    info "  libcdsprpc.so resolvable via ldconfig: $_CDSPRPC_LDC"
   else
-    # Find the highest versioned libcdsprpc.so.N (e.g. libcdsprpc.so.1)
-    _CDSPRPC_VERSIONED=$(find "$_FASTRPC_LIBDIR" -maxdepth 1 -name 'libcdsprpc.so.*' 2>/dev/null \
-      | grep -E 'libcdsprpc\.so\.[0-9]+$' | sort -V | tail -1)
+    # Known defect (qcom-fastrpc1): ships libcdsprpc.so.<N> but no unversioned
+    # libcdsprpc.so symlink. Search common dirs and create it.
+    _CDSPRPC_VERSIONED=""
+    _FASTRPC_LIBDIR=""
+    for _d in /usr/lib/aarch64-linux-gnu /usr/lib /lib; do
+      _v=$(find "$_d" -maxdepth 1 -name 'libcdsprpc.so.*' 2>/dev/null \
+        | grep -E 'libcdsprpc\.so\.[0-9]+$' | sort -V | tail -1 || true)
+      if [[ -n "$_v" ]]; then _CDSPRPC_VERSIONED="$_v"; _FASTRPC_LIBDIR="$_d"; break; fi
+    done
     if [[ -z "$_CDSPRPC_VERSIONED" ]]; then
-      error "libcdsprpc.so is missing and no versioned libcdsprpc.so.<N> was
-  found under $_FASTRPC_LIBDIR after installing qcom-fastrpc1.
+      error "libcdsprpc.so is not resolvable and no versioned libcdsprpc.so.<N> was
+  found under /usr/lib/aarch64-linux-gnu, /usr/lib or /lib.
   HTP/NPU inference will fail with:
     [ERROR] Failed in loading stub: libcdsprpc.so: cannot open shared object file
-  Verify the package installed correctly: dpkg -L qcom-fastrpc1 | grep cdsprpc"
+  Install the FastRPC package, then re-run setup.sh:
+    sudo apt update && sudo apt install -y qcom-fastrpc1   # or: fastrpc"
     fi
-    warn "libcdsprpc.so unversioned symlink missing (known qcom-fastrpc1
-  packaging defect) — creating: $_CDSPRPC_UNVERSIONED -> $_CDSPRPC_VERSIONED"
-    if ! command -v sudo &>/dev/null; then
-      error "'sudo' unavailable to create the required symlink. Run manually:
+    _CDSPRPC_UNVERSIONED="$_FASTRPC_LIBDIR/libcdsprpc.so"
+    warn "libcdsprpc.so unversioned symlink missing — creating: $_CDSPRPC_UNVERSIONED -> $_CDSPRPC_VERSIONED"
+    _SUDO=""
+    if [[ "$(id -u)" -ne 0 ]]; then
+      command -v sudo &>/dev/null || error "'sudo' unavailable to create the required symlink. Run manually:
     sudo ln -s $_CDSPRPC_VERSIONED $_CDSPRPC_UNVERSIONED"
+      _SUDO="sudo"
     fi
-    if ! sudo ln -s "$_CDSPRPC_VERSIONED" "$_CDSPRPC_UNVERSIONED"; then
+    if ! $_SUDO ln -s "$_CDSPRPC_VERSIONED" "$_CDSPRPC_UNVERSIONED"; then
       error "Failed to create symlink. Create manually with:
     sudo ln -s $_CDSPRPC_VERSIONED $_CDSPRPC_UNVERSIONED"
     fi
+    $_SUDO ldconfig 2>/dev/null || true
     info "  created symlink: $_CDSPRPC_UNVERSIONED -> $_CDSPRPC_VERSIONED"
   fi
 else
@@ -263,23 +301,27 @@ fi
 # ---------------------------------------------------------------------------
 # Step 08 — frontend: install dependencies
 # ---------------------------------------------------------------------------
-if [[ "$NO_FRONTEND" -eq 0 ]]; then
+if [[ "$FRONTEND" -eq 1 ]]; then
   info "Step 08: installing frontend dependencies (pnpm install)..."
   pnpm -C "$REPO_ROOT/frontend" install
   info "  frontend dependencies installed"
+elif [[ "$FRONTEND_MODE" == "skip" ]]; then
+  info "Step 08: frontend skipped (--no-frontend)"
 else
-  info "Step 08: skipped (--no-frontend)"
+  info "Step 08: prebuilt frontend/dist found, skipping dependency install"
 fi
 
 # ---------------------------------------------------------------------------
 # Step 09 — frontend: build
 # ---------------------------------------------------------------------------
-if [[ "$NO_FRONTEND" -eq 0 ]]; then
+if [[ "$FRONTEND" -eq 1 ]]; then
   info "Step 09: building frontend (pnpm build)..."
   pnpm -C "$REPO_ROOT/frontend" build
   info "  frontend built → frontend/dist/"
+elif [[ "$FRONTEND_MODE" == "skip" ]]; then
+  info "Step 09: frontend skipped (--no-frontend)"
 else
-  info "Step 09: skipped (--no-frontend)"
+  info "Step 09: prebuilt frontend/dist found, skipping build (use --frontend to rebuild)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -317,7 +359,16 @@ if [[ -d "$REPO_ROOT/data/secrets" ]]; then
   chmod 700 "$REPO_ROOT/data/secrets"
   info "  data/secrets permissions set to 700"
 fi
+
 # ---------------------------------------------------------------------------
+# Steps 10b/11/11b/11c/11d — QAIRT SDK install + config + deps
+# ---------------------------------------------------------------------------
+# QAIRT SDK has no macOS build (its "soc"/arch validity markers are only
+# x86_64-windows-msvc / aarch64-windows-msvc / x86_64-linux-clang /
+# aarch64-oe-linux-gcc11.2 -- never darwin), so model conversion / on-device
+# HTP inference are Windows/Linux-only. Installing it on macOS would just
+# download ~2GB of binaries nothing on this host can run.
+if [[ "$OS_TYPE" != "darwin" ]]; then
 # Step 10b — install QAIRT SDK
 # ---------------------------------------------------------------------------
 # The model-builder tools below require real SDK binaries.  Generating
@@ -427,6 +478,10 @@ else
   warn "python_x64_venv not executable ('$_VENV_X64_PYTHON') — skipping Step 11d"
 fi
 fi  # end: skip Step 11d on linux/aarch64
+else
+  info "Step 10b/11/11b/11c/11d: skipped (macOS has no QAIRT SDK build;"
+  info "  model conversion / on-device HTP inference are Windows/Linux-only)"
+fi  # end: skip Steps 10b-11d on macOS
 
 # ---------------------------------------------------------------------------
 # Step 11e — extra Python packages (onnx / onnxruntime / onnxsim, pinned)
@@ -469,10 +524,12 @@ if [[ "$ARCH" == "aarch64" ]]; then
 else
   echo "  Infer venv   : skipped (aarch64-only)"
 fi
-if [[ "$NO_FRONTEND" -eq 0 ]]; then
-  echo "  Frontend     : frontend/dist/ (built)"
+if [[ "$FRONTEND" -eq 1 ]]; then
+  echo "  Frontend     : frontend/dist/ (built just now)"
+elif [[ "$FRONTEND_MODE" == "skip" ]]; then
+  echo "  Frontend     : skipped (--no-frontend); run build.sh to build it later"
 else
-  echo "  Frontend     : skipped (--no-frontend)"
+  echo "  Frontend     : frontend/dist/ (prebuilt, used as is)"
 fi
 echo ""
 echo "  Next steps:"

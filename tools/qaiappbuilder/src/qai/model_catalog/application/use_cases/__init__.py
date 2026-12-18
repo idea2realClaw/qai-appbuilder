@@ -37,6 +37,10 @@ from .probe_cloud_model_permissions import (
     ProbeCloudModelPermissionsResult,
     ProbeCloudModelPermissionsUseCase,
 )
+from .probe_endpoint import (
+    ProbeProviderEndpointCommand,
+    ProbeProviderEndpointUseCase,
+)
 from .probe_provider import ProbeProviderCommand, ProbeProviderUseCase
 from .refresh_release_manifest import RefreshReleaseManifestUseCase
 from .register_model_entry import RegisterModelEntryUseCase
@@ -44,6 +48,10 @@ from .remove_model_entry import RemoveModelEntryUseCase
 from .remove_version import RemoveVersionCommand, RemoveVersionUseCase
 from .start_download import StartDownloadUseCase
 from .stream_download_progress import StreamDownloadProgressUseCase
+from .sync_qai_service_models import (
+    SyncQaiServiceModelsResult,
+    SyncQaiServiceModelsUseCase,
+)
 from .update_provider_config import UpdateProviderConfigUseCase
 from .verify_checksum import VerifyChecksumUseCase
 
@@ -60,6 +68,8 @@ __all__ = [
     "ListProviderConfigsUseCase",
     "UpdateProviderConfigUseCase",
     "ProbeProviderUseCase",
+    "ProbeProviderEndpointUseCase",
+    "ProbeProviderEndpointCommand",
     "ProbeProviderCommand",
     # Cloud-model permission scan (chat dropdown allowed/denied filter)
     "ProbeCloudModelPermissionsUseCase",
@@ -80,4 +90,7 @@ __all__ = [
     "AUTH_MODE_API_KEY",
     "AUTH_MODE_SSO",
     "QAI_SERVICE_PROVIDER_ID",
+    # Live qai-service model-roster sync (startup, /v1/models probe)
+    "SyncQaiServiceModelsUseCase",
+    "SyncQaiServiceModelsResult",
 ]

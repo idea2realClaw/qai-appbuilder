@@ -29,8 +29,9 @@
  *     fans out to /api/service/models (local) +
  *     /api/model-catalog/cloud-models (cloud) + /api/service/status
  *     (running flag) — see useChatModelList.ts for V1 parity rationale.
- *   POST   /api/service/load-model body { model_name } — auto-load a
- *     local model on `/model <id>` (V1 `useChat.js:1697-1716`).
+ *   Local models are no longer auto-loaded on `/model <id>`: loading now
+ *     happens lazily when the user actually sends a message (see
+ *     `ensureLocalModelReady` in `useChatTurnSubmit.ts`).
  *   POST   /api/system/reboot
  *
  * Command messages are display-only: `store.appendCommandMessage` pushes
@@ -40,12 +41,9 @@
  */
 import { useI18n } from "vue-i18n";
 import { apiJson } from "@/api";
-import { loadServiceModel } from "@/api/serviceControl";
 import { saveChatModelPreference } from "@/composables/chat/useChatModelPreference";
 import { resumeConversationIfRunning } from "@/composables/chat/useActiveChatRunAttach";
-import { useForgeConfig } from "@/composables/useForgeConfig";
 import { useReboot } from "@/composables/useReboot";
-import { IS_INTERNAL } from "@/edition";
 import { fmtTokenCount } from "@/utils/contextBadge";
 import { useChatTabsStore, type TabId, type ChatTab } from "@/stores/chatTabs";
 import {
@@ -57,6 +55,10 @@ import {
   useChatModelList,
   type ChatModelItem,
 } from "@/composables/chat/useChatModelList";
+import {
+  commandWord,
+  useExtensionChatCommands,
+} from "@/composables/chat/useExtensionChatCommands";
 
 // ── Alias table (V1 useChat.js:1569-1573, verbatim) ──────────────────────────
 const TOP_LEVEL_ALIASES: Record<string, string> = {
@@ -101,11 +103,8 @@ export function useChatCommands() {
   const conversations = useConversationsStore();
   const toast = useToastStore();
   const modelList = useChatModelList();
-  // V1 parity (useChat.js:1698): the `/model` auto-load is LOCAL-host-mode
-  // only — in REMOTE mode the daemon switches models server-side, so the
-  // client must not issue a local load-model. Read host_mode from forge.config.
-  const { config: forgeConfig } = useForgeConfig();
   const { requestRebootDirect } = useReboot();
+  const extensionCommands = useExtensionChatCommands();
 
   // ── helpers ────────────────────────────────────────────────────────────────
 
@@ -701,49 +700,18 @@ export function useChatCommands() {
     // V1 parity (useChat.js:1687-1694): persist the global selection so a
     // refresh / new session restores it.
     saveChatModelPreference(found.model_id, found.provider);
-    let replyText = t("chat.modelSwitched", { modelId: found.model_id });
-    // V1 auto-load (useChat.js:1697-1716): if a local model is selected
-    // and isn't currently running, kick off `load-model` on the daemon
-    // and append the resulting message to the reply. Cloud picks never
-    // touch the local daemon. V1 parity (#7): only in LOCAL host mode — in
-    // REMOTE mode the daemon lives on another machine and switches models
-    // server-side on the next request, so the client must not load-model.
-    const hostMode =
-      ((forgeConfig.value?.service_launch as
-        | Record<string, unknown>
-        | undefined)?.host_mode as string | undefined) ?? "local";
-    if (found.is_local && !found.is_running && hostMode === "remote") {
-      replyText += "\n\n" + t("models.remoteModelSelected", { name: found.name });
-    } else if (found.is_local && !found.is_running) {
-      try {
-        // V1 stripped a "<format>::" prefix from `model_id` before
-        // sending; V2 locals don't carry such a prefix (model_id ===
-        // name), but we keep the V1 split-on-"::" defensive logic so
-        // callers passing a fully-qualified id still work.
-        const modelName = found.model_id.includes("::")
-          ? found.model_id.split("::").slice(1).join("::")
-          : found.name;
-        await loadServiceModel({ model_name: modelName });
-        replyText += "\n\n" + t("chat.modelRunning");
-      } catch (le) {
-        const lmsg = le instanceof Error ? le.message : String(le);
-        replyText += t("chat.autoStartFailed", { msg: lmsg });
-      }
-    }
-    reply(tab.id, replyText);
+    // Local models are no longer auto-loaded here: loading now happens
+    // lazily when the user actually sends a message (see
+    // `ensureLocalModelReady` in `useChatTurnSubmit.ts`), not at `/use` time.
+    reply(tab.id, t("chat.modelSwitched", { modelId: found.model_id }));
   }
 
   function cmdHelp(tab: ChatTab): void {
-    // V1 `/help` (useChat.js:1630-1636) — uses the help namespace text.
-    // Internal builds also append the Qualcomm support address so users
-    // who prefer the /help command (rather than the sidebar user menu)
-    // can still find it. IS_INTERNAL is a build-time constant, so the
-    // append branch is DCE'd on external/Release builds — the internal
-    // support address never ships in the open-source bundle.
-    let text = t("help.mainText");
-    if (IS_INTERNAL) {
-      text += "\n\n📮 Support: qai-appbuilder.support@qti.qualcomm.com";
-    }
+    // V1 `/help` (useChat.js:1630-1636) — uses the help namespace text,
+    // plus the support address so users who prefer /help (rather than the
+    // sidebar user menu's "Contact support") can still find it.
+    const extra = extensionCommands.helpText(t("help.extensionCommands"));
+    const text = `${t("help.mainText")}${extra ? `\n\n${extra}` : ""}\n\n📮 Support: qaiappbuilder.support@qti.qualcomm.com`;
     reply(tab.id, text);
   }
 
@@ -777,7 +745,11 @@ export function useChatCommands() {
    * as a command (caller must then NOT send it to the model), `false`
    * when it was not a command at all.
    */
-  async function executeCommand(text: string): Promise<boolean> {
+  async function executeCommand(
+    text: string,
+    /** Sends a message as the user's next turn (an extension command's `prompt`). */
+    sendPrompt: (text: string) => void = () => undefined,
+  ): Promise<boolean> {
     if (!isCommand(text)) {
       return false;
     }
@@ -866,11 +838,25 @@ export function useChatCommands() {
         echoCommand(tabId, raw);
         reply(tab.id, t("help.webuiOcHint"));
         return true;
-      default:
-        // Unknown slash token: not a recognized command. V1 would let it
-        // fall through to the model; we mirror that by returning false so
-        // the caller sends it as a normal prompt.
-        return false;
+      default: {
+        // Not one of ours. An extension may own it (`ui.commands[]`): that is handled here and
+        // never reaches the model. Anything else is not a command: V1 let it fall through to the
+        // model, so do we (return false, the caller sends it as a normal prompt).
+        if (!/^[a-z][a-z0-9_:-]*$/.test(commandWord(raw))) return false;
+        const handled = await extensionCommands.run(raw, {
+          tabId,
+          conversationId: tab.conversationId ?? null,
+          echo: () => echoCommand(tabId, raw),
+          reply: (text) => reply(tabId, text),
+          sendPrompt,
+          leaveBuiltInMode: () => store.setActiveMode(tabId, null),
+          text: {
+            notAvailable: (name) => t("help.extensionCommandGone", { name }),
+            failed: (name, error) => t("help.extensionCommandFailed", { name, error }),
+          },
+        });
+        return handled;
+      }
     }
   }
 

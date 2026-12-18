@@ -1,4 +1,4 @@
-# 🤖 QAI AppBuilder
+# 🤖 QAI Appbuilder
 
 > **A local-first AI workspace for Snapdragon® X-Series PCs — built on a clean DDD/Clean-Architecture core. Featuring an on-device App Builder workbench (ASR / TTS) running natively on the Snapdragon NPU, an AI-driven QNN Model Conversion & Optimization skill (Model Builder), multi-agent streaming chat, and a built Vue 3 WebUI.**
 
@@ -11,7 +11,7 @@
 ---
 
 > ⚡ **In a hurry?** See **[`QUICK-START.md`](QUICK-START.md)** for a 1-page
-> cheat-sheet for installing, building, and running QAI AppBuilder. (An optional developer-only
+> cheat-sheet for installing, building, and running QAI Appbuilder. (An optional developer-only
 > Tauri desktop shell also exists; see below.)
 
 ---
@@ -25,6 +25,7 @@
   - [Multi-Variant Packs](#multi-variant-packs-fp16--int8--w8a16)
   - [Promote Your Own Pack from Model Builder](#promote-your-own-pack-from-model-builder)
 - [🌟 Highlight: Model Builder Skill](#-highlight-model-builder-skill)
+- [☁️ AI Hub Device — Cloud Compile & Profile](#️-ai-hub-device--cloud-compile--profile)
 - [💬 Chat — Multi-Agent Streaming](#-chat--multi-agent-streaming)
   - [Built-in Tools](#built-in-tools)
   - [Try These](#try-these)
@@ -45,6 +46,7 @@
 |--------|-------------|
 | 🧩 **App Builder** | **[HIGHLIGHT]** A built-in workbench that runs ready-to-use **Model Packs** on the local NPU with one click. Self-contained Pack format (`manifest.json` + `runner.py` + optional `SKILL.md`), multi-variant precision switching, a **Sticky Worker** for sub-second repeat inference, history / compare / benchmark / share, and an optional **LLM Agent Pipeline** that lets a cloud LLM orchestrate multiple Packs via `appbuilder_run` tool calls. |
 | 🚀 **Model Builder Skill** | **[HIGHLIGHT]** AI-driven model conversion & optimization — convert PyTorch/ONNX models to QNN format at multiple precisions (FP16/FP32/W8A16/W8A8/W4A16/W4A8…), run inference, and validate results on the Snapdragon NPU — all via natural-language chat. **Best for small-to-medium models under ~2 GB; LLM conversion is NOT supported.** |
+| ☁️ **AI Hub Device** | Compile models and profile performance on Qualcomm AI Hub hosted devices without owning the target hardware. The five-panel workbench covers credentials, device/model discovery, compilation, and profiling with live job output. |
 | 💬 **Multi-Agent Streaming Chat** | Real-time **WebSocket** streaming (with automatic **SSE** fallback), full Markdown + syntax highlighting, plus a **Discussion mode** where multiple named agent personas debate a topic and converge on an implementation plan. |
 | 🔥 **Snapdragon NPU Inference** | Run LLMs locally and offline on the Snapdragon X Elite / X Plus NPU via the GenieAPIService daemon (managed start / stop / status / model-load / live logs). |
 | 🤖 **Multi-Model Support** | Seamlessly switch between local NPU models and cloud models (OpenAI-compatible providers). |
@@ -59,7 +61,7 @@
 
 ## 🏛️ Architecture Overview
 
-QAI AppBuilder has been **fully rewritten as a Clean Architecture / DDD application**. The codebase is organized into bounded contexts under `src/qai/`, an application entry layer under `apps/`, a thin protocol-adapter layer under `interfaces/`, and out-of-the-box assets under `factory/`.
+QAI Appbuilder has been **fully rewritten as a Clean Architecture / DDD application**. The codebase is organized into bounded contexts under `src/qai/`, an application entry layer under `apps/`, a thin protocol-adapter layer under `interfaces/`, and out-of-the-box assets under `factory/`.
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
@@ -96,7 +98,7 @@ QAI AppBuilder has been **fully rewritten as a Clean Architecture / DDD applicat
 
 ## 🧩 App Builder — Run On-Device AI Models
 
-> **The fastest way to use AI models on your Snapdragon NPU.** App Builder is a workbench inside the chat UI where each model is a self-contained **Model Pack** under `factory/chat_features/app-builder/models/<id>/`. Upload an image / record audio / type text, click **Run**, and the result is rendered with the right viewer. Everything runs on-device via QAI AppBuilder + QNN HTP — **nothing is uploaded**.
+> **The fastest way to use AI models on your Snapdragon NPU.** App Builder is a workbench inside the chat UI where each model is a self-contained **Model Pack** under `factory/chat_features/app-builder/models/<id>/`. Upload an image / record audio / type text, click **Run**, and the result is rendered with the right viewer. Everything runs on-device via QAI Appbuilder + QNN HTP — **nothing is uploaded**.
 
 ### Quick Tour
 
@@ -190,9 +192,49 @@ Once you've converted a model with [`model-builder`](#-highlight-model-builder-s
 
 ---
 
+## ☁️ AI Hub Device — Cloud Compile & Profile
+
+Use **AI Hub Device** to compile a model or measure its performance on a Qualcomm AI Hub hosted target without having that device locally. Open the mode picker in the chat input toolbar and select **AI Hub Device**.
+
+AI Hub Device supports two independent sites:
+
+| Selector option | AI Hub site | Workbench |
+|-----------------|-------------|-----------|
+| **Global AI Hub** (default) | <https://aihub.qualcomm.com> | <https://workbench.aihub.qualcomm.com> |
+| **China AI Hub** | <https://aihub.qualcomm.cn> | <https://workbench.aihub.qualcomm.cn> |
+
+The site selector is always visible at the top of the AI Hub Device frame. Select the site where your account, token, models, devices, and cloud jobs reside before loading data or starting a job. Switching sites clears the current selections, results, and other job state, then loads the selected site's configuration; it does not start a job. The selector is disabled while a job is running.
+
+### Setup
+
+1. Create an account and API token at the Global or China AI Hub link above.
+2. Ensure the Python environment running QAI Appbuilder includes the `qai-hub` package. It is a declared application dependency and is installed by the normal project setup; source environments created by other means must install the project dependencies before using this mode.
+3. Configure each site you use with either its server-process environment variable or the **Configure** panel:
+
+   | Site | Environment variable | Persisted configuration |
+   |------|----------------------|-------------------------|
+   | Global | `AIHUB_API_TOKEN` | `data/config/aihub_config.json` |
+   | China | `AIHUB_CHINA_API_TOKEN` | `data/config/aihub_config_china.json` |
+
+For each site, its environment variable takes precedence over its persisted token. Tokens, SDK endpoint, loaded site data, and cloud-job state are kept independent between Global and China; selecting one site never falls back to the other site's credentials. CLI calls receive the selected site's settings through an isolated temporary configuration, which is removed after the call. The Configure panel and configuration API return only masked/presence information and never refill the token input or store a token in browser storage. Do not put tokens in chat prompts, command arguments, screenshots, logs, or files committed to source control.
+
+### Five-panel workflow
+
+| Panel | Use |
+|-------|-----|
+| **Configure** | Save a new API token for the selected site or confirm that its token is configured. |
+| **Devices** | Load the selected site's hosted target-device list and select the device for a job. |
+| **Models** | Load models available to your account on the selected site and select a model ID. |
+| **Compile** | Enter or reuse the model ID, choose a device, submit the compile job, and follow its live output or site-specific AI Hub Workbench link. |
+| **Profile** | Enter or reuse the model ID, choose a device, submit the profile job, and follow the streamed performance results. |
+
+Device and model listings, compilation, and profiling require network access and a valid token for the selected site. Compile and profile jobs run in that site's AI Hub service; they do not require the selected target device to be connected to this computer.
+
+---
+
 ## 🌟 Highlight: Model Builder Skill
 
-> **A flagship capability of QAI AppBuilder** — a built-in chat skill (`factory/chat_features/model-builder/`) that lets you convert, quantize, and validate AI models for the Qualcomm Snapdragon NPU through natural-language conversation, powered by cloud LLMs.
+> **A flagship capability of QAI Appbuilder** — a built-in chat skill (`factory/chat_features/model-builder/`) that lets you convert, quantize, and validate AI models for the Qualcomm Snapdragon NPU through natural-language conversation, powered by cloud LLMs.
 
 > ### ⚠️ Scope & Limitations
 >
@@ -292,7 +334,7 @@ If a quantized model (W8A8 / W8A16 / W4A8 / W4A16) gives poor accuracy, just des
 
 ### Prerequisites
 
-`Setup.bat` installs everything automatically: the QAIRT SDK (~2 GB), Visual Studio 2022 C++ ARM64 build tools, an x86_64 Python 3.10 venv for the QNN converters, and the ARM64 Python 3.13 runtime. Pass `--no-builder` to `Setup.bat` to skip the conversion toolchain if you only need chat / App Builder.
+`Setup.bat` installs the fast base runtime by default (Python 3.13 venv + dependencies), which is enough for chat / App Builder with pre-built models. To convert models, add the conversion toolchain with `Setup.bat --builder`: the QAIRT SDK (~2 GB), Visual Studio 2022 C++ build tools, and an x86_64 Python 3.10 venv for the QNN converters. Other opt-in components: `--voice-models`, `--git`, `--frontend`; `--full` installs everything.
 
 ---
 
@@ -351,7 +393,7 @@ Copy any of these into the chat box to see the tools in action:
 
 ## 🚀 Installation
 
-> **Platform:** Windows on Snapdragon (ARM64) — `Setup.bat` automatically downloads `uv`, Python 3.13 ARM64, PortableGit, and Node.js into `%LOCALAPPDATA%\QAIModelBuilder\` — **no administrator rights and no manual Python install required**; on Linux, `setup.sh` detects and installs what's needed.
+> **Platform:** Windows on Snapdragon (ARM64) — `Setup.bat` automatically downloads `uv` and Python 3.13 ARM64 (plus PortableGit and Node.js when you pass `--git` / `--frontend` / `--full`) into `%LOCALAPPDATA%\QAIModelBuilder\` — **no administrator rights and no manual Python install required**; on Linux, `setup.sh` detects and installs what's needed.
 
 ### Windows
 
@@ -379,11 +421,12 @@ bash start.sh
 
 | Windows | Linux | Purpose |
 |---------|-------|---------|
-| `Setup.bat` | `setup.sh` | **The single install entry point.** Windows: downloads `uv`, installs Python 3.13 (ARM64 by default; `--arch x64` installs the x64 build), creates the venv at `%LOCALAPPDATA%\QAIModelBuilder\envs\.venv_arm64_313` (or `.venv_x64_313`), installs runtime deps, initializes `data/`, and installs PortableGit / Node+pnpm / QAIRT SDK / VS 2022 / TTS data / WebView2 (flags: `--arch arm64|x64`, `--no-builder`, `--dev`, `--desktop`, `--no-pause`). Linux: reuses the system Python 3.12 / Node.js / pnpm, creates `envs/venv`, installs the QAIRT SDK and dependencies, initializes `data/` (only flag: `--no-frontend`). |
+| `Setup.bat` | `setup.sh` | **The single install entry point.** Windows: downloads `uv`, installs Python 3.13 (ARM64 by default; `--arch x64` installs the x64 build), creates the venv at `envs\.venv_arm64_313` (or `.venv_x64_313`) inside the project folder, installs runtime deps, initializes `data/`, and installs WebView2. Opt-in components (off by default): QAIRT SDK / VS 2022 (`--builder`), TTS data (`--voice-models`), PortableGit (`--git`), Node+pnpm (`--frontend`); `--full` enables all of them (other flags: `--arch arm64|x64`, `--dev`, `--desktop`, `--no-pause`). Linux: creates `envs/venv` (Python 3.12), installs the QAIRT SDK and dependencies, initializes `data/`; frontend install/build is skipped by default — pass `--frontend` to bootstrap project-local Node/pnpm (`scripts/setup/node_bootstrap.sh`) and build it too. |
 | `Start.bat` | `start.sh` | Starts the server (supervised). The port is **not hard-coded** — the supervisor probes a fallback list and writes the real URL to `data/runtime/server.endpoint.json`. Windows opens the browser automatically and supports `--reload` hot-reload; on Linux use `--port N` to override the port, `Ctrl+C` to stop. |
-| `Build.bat` | *(no standalone script — see manual command above)* | Builds the Vue 3 SPA into `frontend/dist/` (pnpm). Windows supports `--full` (typecheck+lint+test), `--install`, `--clean`, `--desktop`; on Linux the frontend build is already embedded in `setup.sh` — to rebuild manually run `pnpm -C frontend build`. |
+| `Build.bat` | `build.sh` | Builds the Vue 3 SPA into `frontend/dist/` (pnpm). Both support `--full` (typecheck+lint+test), `--install`, `--clean`; `build.sh` bootstraps its own project-local Node.js/pnpm (`scripts/setup/node_bootstrap.sh`) and ignores `--desktop` (Tauri is Windows-only). |
 | `Console.bat` | *(no standalone script — use `source envs/venv/bin/activate`)* | Opens an interactive shell with the host-arch venv activated. |
 | `Uninstall.bat` | *(no standalone script — remove `envs/` manually)* | Uninstaller — rolls back what `Setup.bat` installed outside the project dir; **does not delete `data/`**. |
+
 
 
 ---
@@ -392,7 +435,7 @@ bash start.sh
 
 After installation, double-click **`Start.bat`** (or launch the desktop app; on Linux run `bash start.sh`). The server binds the backend port defined in `factory/config/ports.json` (the single source of truth for all ports; falls back to other candidates from that file if the port is occupied) and opens your browser automatically. The actual URL is written to `data/runtime/server.endpoint.json`.
 
-> Changed the **backend**? Just restart `Start.bat` / `bash start.sh` (Python is interpreted — no build step). Changed the **frontend**? On Windows run `Build.bat`, then `Start.bat`; on Linux re-run `bash setup.sh`, then `bash start.sh`.
+> Changed the **backend**? Just restart `Start.bat` / `bash start.sh` (Python is interpreted — no build step). Changed the **frontend**? Run `Build.bat` / `bash build.sh`, then (re)launch `Start.bat` / `bash start.sh`.
 
 ---
 
@@ -402,7 +445,7 @@ After installation, double-click **`Start.bat`** (or launch the desktop app; on 
 
 **Route1** is the built-in default cloud provider — no need to apply for your own API key, works out of the box, and is a convenient way to quickly try out the system's features. **Route1 allocates a fixed token quota per Qualcomm account**: once the quota is exhausted, this provider becomes unavailable, and you can switch to a third-party cloud model you configure yourself (see the setup steps below). For long-term or heavy usage, we recommend connecting your own cloud model provider.
 
-> **QAI AppBuilder can connect to any OpenAI-compatible third-party cloud AI model** (e.g. OpenAI, Azure OpenAI, DeepSeek, Qwen, Kimi, etc.), for use in model conversion and to power the [LLM Multi-Model Agent Pipeline](#llm-multi-model-agent-pipeline) that autonomously orchestrates your local App Builder Packs.
+> **QAI Appbuilder can connect to any OpenAI-compatible third-party cloud AI model** (e.g. OpenAI, Azure OpenAI, DeepSeek, Qwen, Kimi, etc.), for use in model conversion and to power the [LLM Multi-Model Agent Pipeline](#llm-multi-model-agent-pipeline) that autonomously orchestrates your local App Builder Packs.
 
 ### Setup Steps
 
@@ -510,7 +553,6 @@ Skills are the plugin-extension mechanism. There are two kinds, kept separate by
 | `file-manager` | File system operations |
 | `weather` | China weather queries |
 | `read-arxiv-paper` | Read & summarize arXiv papers |
-| `email-163-com` | 163 Mail send/receive |
 
 ### How to Use
 
@@ -553,7 +595,7 @@ Describe how the AI should use this skill...
 | **OS** | Ubuntu 22.04 / 24.04 (x86_64 or aarch64, e.g. QCS8300 and other Snapdragon IoT boards) |
 | **CPU** (HTP/NPU inference) | Qualcomm HTP on aarch64, requires the `qcom-fastrpc1` package for `libcdsprpc.so` (`setup.sh` detects this and prints install guidance; if already installed but missing the unversioned symlink, `setup.sh` creates it automatically) |
 | **Python** | System must have 3.12 pre-installed (`sudo apt install python3.12 python3.12-venv`); aarch64 additionally needs `python3.12-dev` (for compiling onnxsim) |
-| **Node.js / pnpm** | Node.js ≥ 22, pnpm ≥ 9 (needed to build the frontend; skip with `--no-frontend`) |
+| **Node.js / pnpm** | Not required on Linux — the release package ships `frontend/dist` prebuilt; `setup.sh` / `build.sh` bootstrap a project-local Node 22 + pnpm 11.9.0 only when it is missing (`scripts/setup/node_bootstrap.sh`, lives entirely under `envs/`). `setup.sh --frontend` forces a rebuild, `--no-frontend` skips it. The package is built on Windows with `installer\package_linux.ps1` |
 | **Build tools** (aarch64 only) | `cmake` + `build-essential` (C++ compiler), for building onnxsim==0.4.36 from source (no aarch64 pre-built wheel exists for this version) |
 | **QAIRT SDK** | Automatically downloaded and installed by `setup.sh` to `~/qairt/<version>` (or `$QAIRT_SDK_ROOT`) |
 
@@ -606,13 +648,13 @@ The **Sticky Worker** keeps the inference subprocess alive between runs on the s
 
 **Q: Does App Builder run models in the cloud?**
 
-**Always on-device.** Every Pack runs through QAI AppBuilder + QNN HTP on the local NPU. Inputs never leave your machine; a cloud LLM (when used) only sees summarized result text you choose to send.
+**Always on-device.** Every Pack runs through QAI Appbuilder + QNN HTP on the local NPU. Inputs never leave your machine; a cloud LLM (when used) only sees summarized result text you choose to send.
 
 ---
 
 ## 📄 License
 
-QAI AppBuilder is licensed under the BSD 3-Clause "New" or "Revised" License. See [LICENSE](LICENSE) for details.
+QAI Appbuilder is licensed under the BSD 3-Clause "New" or "Revised" License. See [LICENSE](LICENSE) for details.
 
 ---
 

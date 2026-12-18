@@ -28,10 +28,23 @@ set(VS_VC_SEARCH_PATHS ${VS_VC_PATH} ${VS_VC_BUILD_TOOL_PATH})
 if (MSVC)
     set(MSVC_CLANG_COMPILER "")
     set(MSVC_CLANG_LINKER "")
+    set(MSVC_CLANG_LIBOMP_LIBRARY "")
     foreach (_vs_vc_candidate ${VS_VC_SEARCH_PATHS})
         if (NOT MSVC_CLANG_COMPILER AND EXISTS "${_vs_vc_candidate}/Tools/Llvm/ARM64/bin/clang.exe")
             set(MSVC_CLANG_COMPILER ${_vs_vc_candidate}/Tools/Llvm/ARM64/bin/clang.exe)
             set(MSVC_CLANG_LINKER ${_vs_vc_candidate}/Tools/Llvm/ARM64/bin/lld.exe)
+        endif ()
+        if (NOT MSVC_CLANG_LIBOMP_LIBRARY)
+            file(GLOB _msvc_libomp_libs "${_vs_vc_candidate}/Tools/MSVC/*/lib/arm64/libomp.lib")
+            if (_msvc_libomp_libs)
+                list(SORT _msvc_libomp_libs COMPARE NATURAL)
+                list(POP_BACK _msvc_libomp_libs MSVC_CLANG_LIBOMP_LIBRARY)
+            endif ()
+        endif ()
+    endforeach ()
+    foreach (_vs_vc_candidate ${VS_VC_SEARCH_PATHS})
+        if (NOT MSVC_CLANG_LIBOMP_LIBRARY AND EXISTS "${_vs_vc_candidate}/Tools/Llvm/ARM64/lib/libomp.lib")
+            set(MSVC_CLANG_LIBOMP_LIBRARY ${_vs_vc_candidate}/Tools/Llvm/ARM64/lib/libomp.lib)
         endif ()
     endforeach ()
     if (NOT MSVC_CLANG_COMPILER)
@@ -39,6 +52,9 @@ if (MSVC)
         # 构建阶段针对该路径给出的报错更直观、可定位。
         set(MSVC_CLANG_COMPILER ${VS_VC_PATH}/Tools/Llvm/ARM64/bin/clang.exe)
         set(MSVC_CLANG_LINKER ${VS_VC_PATH}/Tools/Llvm/ARM64/bin/lld.exe)
+    endif ()
+    if (NOT MSVC_CLANG_LIBOMP_LIBRARY)
+        set(MSVC_CLANG_LIBOMP_LIBRARY ${VS_VC_PATH}/Tools/Llvm/ARM64/lib/libomp.lib)
     endif ()
 endif ()
 
@@ -189,6 +205,16 @@ if (MSVC)
     # 并显式预先声明 CMAKE_C_COMPILER_WORKS/CMAKE_CXX_COMPILER_WORKS 为已知可用(该编译器已在
     # 顶层项目自己的构建中得到验证)，跳过导致 FTK1011 的 TryCompile 检测，而不需要回退到
     # Ninja + Clang。
+    # Libappbuilder 自己的 CMakeLists.txt 在多处直接读取 $ENV{QNN_SDK_ROOT}（而非一个
+    # 可传入的 CMake 缓存变量）来设置 include/lib 路径。ExternalProject_Add 的“命令行是否
+    # 变化”增量检测只比对 CMAKE_ARGS 的文本，感知不到纯环境变量的变化；因此机器升级了
+    # QNN SDK 并重新 configure 顶层工程后，libappbuilder.dll 仍可能因为自己的 configure
+    # 步骤被跳过而继续沿用旧 SDK 头文件编译产物，与顶层一起拷贝的新版 QnnHtp.dll/Genie.dll
+    # 之间出现接口版本不匹配（表现为 QNN 报 "Unable to find a valid interface"，具体发生在
+    # 依赖 libappbuilder 的音频/图像等多模态子模型加载路径）。下面这个 -D 本身不会被该子
+    # 工程的 CMakeLists.txt 消费，只是作为“哨兵”让 ExternalProject_Add 的命令行比对能
+    # 感知到 QNN_SDK_ROOT 的变化，从而在下次构建时自动重新 configure 并重新编译
+    # libappbuilder，不必每次升级 SDK 都手动删除整个构建目录做完全 clean rebuild。
     ExternalProject_Add(Libappbuilder
             SOURCE_DIR ${LIBAPPBUILDER_ROOT}
             BINARY_DIR ${CMAKE_BINARY_DIR}/libappbuilder-build
@@ -196,6 +222,7 @@ if (MSVC)
             -DCMAKE_C_COMPILER_WORKS=1
             -DCMAKE_CXX_COMPILER_WORKS=1
             -DCMAKE_BUILD_TYPE=Release
+            -DQNN_SDK_ROOT_CHANGE_SENTINEL:STRING=$ENV{QNN_SDK_ROOT}
             INSTALL_COMMAND ""
             BUILD_IN_SOURCE OFF
     )
@@ -205,12 +232,15 @@ if (MSVC)
     list(APPEND EXTERNAL_LIBS libappbuilder)
 elseif (UNIX)
     # Native Linux: build libappbuilder.so via the top-level CMake project
+    # 同上（MSVC 分支）注释：这个哨兵变量同样用于让 ExternalProject_Add 感知 QNN_SDK_ROOT
+    # 的变化，避免 Linux 侧增量构建遗留旧 SDK 版本的 libappbuilder.so。
     ExternalProject_Add(Libappbuilder
             SOURCE_DIR ${LIBAPPBUILDER_ROOT}
             BINARY_DIR ${CMAKE_BINARY_DIR}/libappbuilder-build
             CMAKE_ARGS
             -DCMAKE_BUILD_TYPE=Release
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+            -DQNN_SDK_ROOT_CHANGE_SENTINEL:STRING=$ENV{QNN_SDK_ROOT}
             INSTALL_COMMAND ""
             BUILD_IN_SOURCE OFF
     )
@@ -358,10 +388,23 @@ if (MSVC)
         list(APPEND EXTERNAL_BIN ${CMAKE_BINARY_DIR}/adreno-opencl-kernels-src/adreno-opencl-kernels.dll)
 
         # ggml-cpu 后端在 ARM64 上不支持 MSVC(cl.exe),需要 Clang,与 MNN 保持一致的 Ninja + clang-cl 工具链
+        set(KLEIDIAI_SRC_DIR ${CMAKE_BINARY_DIR}/kleidiai-src)
+        ExternalProject_Add(KleidiAISrc
+                GIT_REPOSITORY https://github.com/ARM-software/kleidiai.git
+                GIT_TAG 77bf24e290d30988a5d5792041442af99f60ebf0
+                GIT_SHALLOW OFF
+                SOURCE_DIR ${KLEIDIAI_SRC_DIR}
+                PATCH_COMMAND ${CMAKE_COMMAND} -DKLEIDIAI_SRC_DIR=<SOURCE_DIR> -P ${CMAKE_CURRENT_LIST_DIR}/kleidiai_windows_clang.cmake
+                CONFIGURE_COMMAND ""
+                BUILD_COMMAND ""
+                INSTALL_COMMAND ""
+        )
+
+        set(LLAMACPP_SRC_DIR ${G_EXTERNAL_DIR}/llama.cpp)
         ExternalProject_Add(Libllama.cpp
-                SOURCE_DIR ${G_EXTERNAL_DIR}/llama.cpp
+                SOURCE_DIR ${LLAMACPP_SRC_DIR}
                 BINARY_DIR ${CMAKE_BINARY_DIR}/llama-cpp-build
-                DEPENDS OpenCLICDLoader
+                DEPENDS OpenCLICDLoader KleidiAISrc
                 CMAKE_GENERATOR Ninja
                 CMAKE_ARGS
                 -DCMAKE_SYSTEM_NAME=Windows
@@ -370,14 +413,22 @@ if (MSVC)
                 -DCMAKE_CXX_COMPILER=${MSVC_CLANG_COMPILER}
                 -DCMAKE_LINKER=${MSVC_CLANG_LINKER}
                 -DCMAKE_BUILD_TYPE=Release
+                -DCMAKE_UNITY_BUILD=OFF
                 -DCMAKE_POSITION_INDEPENDENT_CODE=ON
                 -DCMAKE_PREFIX_PATH=${OPENCL_INSTALL_PREFIX}
                 # ARM64 向量化/快速数学编译选项，用于加速 ggml CPU 侧计算(Ninja + Clang 工具链)
-                "-DCMAKE_C_FLAGS=-march=armv8.7-a -fvectorize -ffp-model=fast -fno-finite-math-only"
-                "-DCMAKE_CXX_FLAGS=-march=armv8.7-a -fvectorize -ffp-model=fast -fno-finite-math-only"
+                "-DCMAKE_C_FLAGS=-march=armv8.7-a -fvectorize -ffp-model=fast -fno-finite-math-only -DNOMINMAX"
+                "-DCMAKE_CXX_FLAGS=-march=armv8.7-a -fvectorize -ffp-model=fast -fno-finite-math-only -DNOMINMAX"
+                -DOpenMP_libomp_LIBRARY=${MSVC_CLANG_LIBOMP_LIBRARY}
+                -DGGML_CPU_KLEIDIAI=ON
+                -DFETCHCONTENT_SOURCE_DIR_KLEIDIAI=${KLEIDIAI_SRC_DIR}
                 -DGGML_OPENCL=ON
                 # 预编译 Adreno OpenCL kernel 支持，详见 playbook 3.3.5
                 -DGGML_OPENCL_USE_ADRENO_BIN_KERNELS=ON
+                # fork README 第7节要求的 Adreno OpenCL 运行时 kernel 支持(与上面预编译 bin kernel 并存)
+                -DGGML_OPENCL_USE_ADRENO_KERNELS=ON
+                -DGGML_OPENCL_EMBED_KERNELS=ON
+                -DGGML_OPENCL_TARGET_VERSION=300
                 -DLLAMA_CURL=OFF
                 -DLLAMA_HTTPLIB=OFF
                 -DLLAMA_BUILD_SERVER=OFF
@@ -390,10 +441,10 @@ if (MSVC)
                 INSTALL_COMMAND ""
         )
         list(APPEND EXTERNAL_HEADER_PATH
-                ${G_EXTERNAL_DIR}/llama.cpp/include
-                ${G_EXTERNAL_DIR}/llama.cpp/common
-                ${G_EXTERNAL_DIR}/llama.cpp/ggml/include
-                ${G_EXTERNAL_DIR}/llama.cpp/tools/mtmd
+                ${LLAMACPP_SRC_DIR}/include
+                ${LLAMACPP_SRC_DIR}/common
+                ${LLAMACPP_SRC_DIR}/ggml/include
+                ${LLAMACPP_SRC_DIR}/tools/mtmd
         )
         list(APPEND EXTERNAL_LIB_PATH
                 ${CMAKE_BINARY_DIR}/llama-cpp-build/src

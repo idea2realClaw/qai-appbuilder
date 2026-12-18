@@ -17,7 +17,7 @@ and is layered on top of the discovered metadata by the HTTP route layer.
 Public API:
     - :class:`SkillInfo` — immutable discovered skill record.
     - :class:`SkillDiscovery` — scans a directory and returns ``SkillInfo``.
-    - :data:`VALID_MODES` / :data:`NPU_MODES` — the 4-state mode sets.
+    - :data:`VALID_MODES` — the 4-state mode sets.
 """
 
 from __future__ import annotations
@@ -26,12 +26,13 @@ from qai.platform.skills.discovery import (
     CLOUD_VISIBLE_MODES,
     DEFAULT_SKILL_MODES,
     LOCAL_VISIBLE_MODES,
-    NPU_MODES,
     VALID_MODES,
+    ContributedSkillRoot,
     SkillDiscovery,
     SkillInfo,
     parse_skill_metadata,
     resolve_skill_mode,
+    set_contributed_default_modes,
 )
 from qai.platform.skills.placeholders import (
     expand_skill_placeholders,
@@ -44,8 +45,8 @@ __all__ = [
     "CLOUD_VISIBLE_MODES",
     "DEFAULT_SKILL_MODES",
     "LOCAL_VISIBLE_MODES",
-    "NPU_MODES",
     "VALID_MODES",
+    "ContributedSkillRoot",
     "SkillDiscovery",
     "SkillInfo",
     "expand_skill_placeholders",
@@ -54,4 +55,5 @@ __all__ = [
     "resolve_skill_mode",
     "reset_app_root",
     "set_app_root",
+    "set_contributed_default_modes",
 ]

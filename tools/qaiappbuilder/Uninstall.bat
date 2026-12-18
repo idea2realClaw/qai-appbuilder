@@ -6,16 +6,18 @@ REM SPDX-License-Identifier: BSD-3-Clause
 REM ---------------------------------------------------------------------
 
 REM ===========================================================================
-REM   QAI ModelBuilder v2 -- Uninstaller (Clean Cutover)
+REM   QAI Appbuilder v2 -- Uninstaller (Clean Cutover)
 REM
 REM   Thin wrapper that delegates to ``scripts/init/uninstall.py``.
 REM   Rolls back ONLY what Setup.bat installed OUTSIDE the project directory:
 REM     1. Stop running services
-REM     2. Delete venvs + signed Python (WDAC fallback) + PortableGit + Node.js (%LOCALAPPDATA%\QAIModelBuilder\)
+REM     2. Delete venvs (<repo>\envs\) + signed Python (WDAC fallback) + PortableGit + Node.js (%LOCALAPPDATA%\QAIModelBuilder\)
 REM     3. Delete temp files (%TEMP%\QAIModelBuilder\)
 REM     4. Clean install temp archives in data\downloads\ (whitelist)
 REM     5. Remove data\bin (uv / aria2c / 7zr Setup-installed tooling)
-REM     6. Remove uv-managed Python interpreters (%APPDATA%\uv\python\)
+REM     6. (--clean-uv / --all only) Remove uv-managed Python interpreters (%APPDATA%\uv\python\)
+REM        They are SHARED: the installed QAI Appbuilder's venv (and any other venv built
+REM        from them) points at them, so a default uninstall leaves them alone.
 REM
 REM   Note: previous versions also cleaned AppContainer sandbox ACEs and
 REM   orphaned AppContainer registry profiles. The Windows AppContainer /
@@ -29,7 +31,7 @@ REM     Uninstall.bat                Interactive default uninstall
 REM     Uninstall.bat --help / -h    Show full help (lists every option)
 REM     Uninstall.bat --yes / -y     Non-interactive default uninstall
 REM     Uninstall.bat --quiet        Same as --yes
-REM     Uninstall.bat --clean-uv     Default + uv package cache (SHARED)
+REM     Uninstall.bat --clean-uv     Default + uv-managed Pythons + uv package cache (SHARED)
 REM     Uninstall.bat --all          FULL uninstall: default + uv cache +
 REM                                  QAIRT SDK + Playwright Chromium +
 REM                                  vendor caches + %TEMP%\jieba.cache.
@@ -49,8 +51,8 @@ REM                                  SHARED with every other Rust project.
 REM                                  Implies --desktop. NOT implied by --all.
 REM     Uninstall.bat --all --vs     Everything: --all PLUS uninstall VS 2022.
 REM
-REM   IMPORTANT: This script does NOT touch the project directory or its
-REM   data/ folder (qai.db, logs, sandboxes, downloads, config) -- that is
+REM   IMPORTANT: Apart from envs\ (venvs) and data\bin (tools), this script does
+REM   NOT touch the project directory or its data/ folder (qai.db, logs, sandboxes, downloads, config) -- that is
 REM   USER DATA and is left fully intact. Delete the project folder yourself
 REM   only if you want to remove the application entirely.
 REM ===========================================================================
@@ -68,7 +70,7 @@ for %%a in (%*) do (
 
 echo.
 echo  +--------------------------------------------------+
-echo  ^|   QAI ModelBuilder v2 - Uninstaller             ^|
+echo  ^|   QAI Appbuilder v2 - Uninstaller             ^|
 echo  +--------------------------------------------------+
 echo  ^|   Removes what Setup.bat installed OUTSIDE the  ^|
 echo  ^|   project (venvs, PortableGit, temp). Your      ^|
@@ -90,9 +92,9 @@ REM   4. None of the above -> fall through to :manual_cleanup, which now
 REM      handles --all and --vs in pure batch / PowerShell.
 REM
 REM NOTE: the venv/interpreter locator only picks WHICH python drives
-REM uninstall.py; the actual cleanup deletes the whole
-REM %LOCALAPPDATA%\QAIModelBuilder tree -- venvs (.venv_arm64_313 /
-REM .venv_x64_313 / .venv_x64_310), the WDAC-fallback signed Python under
+REM uninstall.py; the actual cleanup deletes the whole <repo>\envs tree
+REM (.venv_arm64_313 / .venv_x64_313 / .venv_x64_310) and the whole
+REM %LOCALAPPDATA%\QAIModelBuilder tree -- the WDAC-fallback signed Python under
 REM python\3.13 + python\3.10, PortableGit, Node.js -- and, below, uv
 REM interpreters for BOTH architectures, so removal is host-arch-independent.
 REM (A signed Python REUSED from an existing system install, e.g. an official
@@ -141,7 +143,8 @@ if /i "%HOST_ARCH%"=="x64" set "VENV_DIR_NAME=.venv_x64_313"
 if /i "%HOST_ARCH%"=="x64" set "UV_CPY_ARCH=x86_64"
 
 set "LOCALAPP_QAI=%LOCALAPPDATA%\QAIModelBuilder"
-set "VENV_PYTHON=%LOCALAPP_QAI%\envs\%VENV_DIR_NAME%\Scripts\python.exe"
+set "REPO_ENVS=%~dp0envs"
+set "VENV_PYTHON=%REPO_ENVS%\%VENV_DIR_NAME%\Scripts\python.exe"
 set "UV_PYTHON_ROOT=%APPDATA%\uv\python"
 set "UV_CPY313=%UV_PYTHON_ROOT%\cpython-3.13-windows-%UV_CPY_ARCH%-none\python.exe"
 set "PYTHON="
@@ -152,7 +155,7 @@ if exist "%VENV_PYTHON%" (
     REM The interpreter lives INSIDE the tree we are about to delete. A
     REM running EXE image is locked on Windows, so uninstall.py cannot
     REM rmtree it from within (WinError 5). We tell Python to SKIP the
-    REM LOCALAPPDATA tree and delete it ourselves below, after Python exits.
+    REM venv / LOCALAPPDATA trees and delete them ourselves below, after Python exits.
     set "PYTHON_IN_TREE=1"
     goto :python_ready
 )
@@ -178,7 +181,7 @@ if not defined PYTHON (
 REM -- Parse arguments and delegate to Python ----------------------------------
 REM Six orthogonal flags:
 REM   --yes / -y / --quiet : skip interactive confirmation prompt
-REM   --clean-uv           : also remove uv package cache (SHARED resource)
+REM   --clean-uv           : also remove uv-managed Pythons + uv package cache (SHARED)
 REM   --all                : FULL uninstall (uv cache + QAIRT + Playwright +
 REM                          vendor caches + jieba.cache); also implies --yes
 REM                          (used non-interactively in the all-in handler).
@@ -248,14 +251,24 @@ REM Python has now exited, so the venv python.exe is no longer locked. Only
 REM do this when (a) we ran the in-tree interpreter AND (b) Python completed
 REM successfully (exit 0) -- never on user-cancel (exit 1) or error (exit 2).
 if defined PYTHON_IN_TREE if "!PY_EXIT!"=="0" (
+    if exist "%REPO_ENVS%" (
+        echo  [INFO] Removing venvs post-exit: %REPO_ENVS%
+        rd /s /q "%REPO_ENVS%" 2>nul
+        if exist "%REPO_ENVS%" (
+            echo  [WARN] Could not fully remove %REPO_ENVS%.
+            echo         Some files may still be locked; reboot and delete it manually.
+        ) else (
+            echo  [OK]   Venvs removed.
+        )
+    )
     if exist "%LOCALAPP_QAI%" (
-        echo  [INFO] Removing venvs tree post-exit: %LOCALAPP_QAI%
+        echo  [INFO] Removing tools tree post-exit: %LOCALAPP_QAI%
         rd /s /q "%LOCALAPP_QAI%" 2>nul
         if exist "%LOCALAPP_QAI%" (
             echo  [WARN] Could not fully remove %LOCALAPP_QAI%.
             echo         Some files may still be locked; reboot and delete it manually.
         ) else (
-            echo  [OK]   Venvs tree removed.
+            echo  [OK]   Tools tree removed.
         )
     )
 )
@@ -291,6 +304,12 @@ REM  the venv (and the system has no other Python).
 REM ===========================================================================
 :manual_cleanup
 
+REM This path is reached before the flag parsing above runs, so read the two flags it honours here.
+for %%a in (%*) do (
+    if /i "%%~a"=="--clean-uv" set "PY_HAS_CLEAN_UV=1"
+    if /i "%%~a"=="--all"      set "PY_HAS_ALL=1"
+)
+
 echo -- Manual fallback: stopping processes ------------------------------------
 REM The API server's bound port is dynamic (see apps/cli/serve.py
 REM FALLBACK_PORTS) — Hyper-V / WSL2 can reserve the documented default
@@ -321,6 +340,7 @@ timeout /t 3 /nobreak >nul
 for /f "tokens=2" %%p in ('wmic process where "ExecutablePath like '%%%LOCALAPPDATA:\=\\%%%\\QAIModelBuilder%%'" get ProcessId 2^>nul ^| findstr /r "[0-9]"') do (
     taskkill /f /pid %%p >nul 2>&1
 )
+powershell -NoProfile -Command "$p = '%REPO_ENVS%'; Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($p, 'OrdinalIgnoreCase') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 timeout /t 2 /nobreak >nul
 
 REM NOTE: we deliberately do NOT touch %~dp0data\ files outside data\bin\ or
@@ -328,9 +348,16 @@ REM data\downloads\ install temp archives. data\ otherwise holds USER DATA
 REM (qai.db, logs, runtime model weights, config) and must survive.
 
 echo -- Manual fallback: removing venvs ----------------------------------------
+if exist "%REPO_ENVS%" (
+    rd /s /q "%REPO_ENVS%" 2>nul
+    echo    [OK] Venvs removed.
+) else (
+    echo    [SKIP] Not present.
+)
+echo -- Manual fallback: removing %LOCALAPPDATA%\QAIModelBuilder -------------
 if exist "%LOCALAPPDATA%\QAIModelBuilder" (
     rd /s /q "%LOCALAPPDATA%\QAIModelBuilder" 2>nul
-    echo    [OK] Venvs removed.
+    echo    [OK] Tools removed.
 ) else (
     echo    [SKIP] Not present.
 )
@@ -389,11 +416,17 @@ if exist "%~dp0data\config\host_arch" (
 )
 
 echo -- Manual fallback: removing uv-managed Python interpreters ---------------
+REM Shared with every venv built from them (e.g. the installed app's): only with --clean-uv / --all.
 REM uv places Python interpreters under %APPDATA%\uv\python\ as directory
 REM SYMLINKS or JUNCTIONS pointing into uv's cache. PowerShell's
 REM Remove-Item -Force unlinks the link without recursing into the target,
 REM preserving uv cache integrity.
-if exist "%APPDATA%\uv\python" (
+set "_RM_UV_PY="
+if defined PY_HAS_CLEAN_UV set "_RM_UV_PY=1"
+if defined PY_HAS_ALL set "_RM_UV_PY=1"
+if not defined _RM_UV_PY (
+    echo    [SKIP] kept ^(shared; pass --clean-uv or --all to remove^).
+) else if exist "%APPDATA%\uv\python" (
     powershell -NoProfile -Command "$root = '%APPDATA%\uv\python'; $patterns = @('cpython-3.13-windows-aarch64*','cpython-3.13.*-windows-aarch64*','cpython-3.13-windows-x86_64*','cpython-3.13.*-windows-x86_64*','cpython-3.10-windows-x86_64*','cpython-3.10.*-windows-x86_64*'); $count = 0; foreach ($p in $patterns) { Get-ChildItem -LiteralPath $root -Directory -Filter $p -ErrorAction SilentlyContinue | ForEach-Object { try { Remove-Item -LiteralPath $_.FullName -Force -Recurse -ErrorAction Stop; $count++ } catch { Write-Host ('   [WARN] could not remove ' + $_.FullName + ': ' + $_.Exception.Message) } } }; Write-Host ('   [OK]   Removed ' + $count + ' interpreter directory/directories.')"
 ) else (
     echo    [SKIP] %APPDATA%\uv\python not present.
@@ -765,7 +798,7 @@ echo.
 echo      --yes, -y         Non-interactive: skip the default y/N prompt.
 echo      --quiet           Alias for --yes.
 echo.
-echo      --clean-uv        Default + uv package cache
+echo      --clean-uv        Default + uv-managed Pythons + uv package cache
 echo                        ^(%%LOCALAPPDATA%%\uv\cache^).
 echo                        WARNING: SHARED with other uv projects.
 echo                        Implied by --all.

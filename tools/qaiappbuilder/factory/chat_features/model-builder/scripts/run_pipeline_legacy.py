@@ -5,7 +5,14 @@
 """
 run_pipeline_legacy.py - LEGACY End-to-End QNN Pipeline (ONNX -> C++/BIN -> DLL -> .bin)
 
->>> LEGACY / SECONDARY PATH <<<
+>>> NO LONGER SUPPORTED <<<
+
+This legacy DLL pipeline (ONNX -> C++/BIN -> DLL -> .bin) needed Visual Studio to compile a
+model .dll. Setup no longer installs Visual Studio, so running this script now exits with an
+error. Use ``run_pipeline.py`` (ONNX -> DLC -> .bin), which needs no compiler. The rest of this
+file is kept only as a reference for the old behaviour.
+
+>>> LEGACY / SECONDARY PATH (historical description) <<<
 
 This is the OLD DLL-based pipeline. The default entry point is now
 ``run_pipeline.py`` which runs the newer DLC-based path
@@ -64,20 +71,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-# Legacy Flow C compiles an aarch64-windows-msvc .dll and generates its
-# context binary in-process — requires a real ARM64 build+runtime. Reject
-# on any other host BEFORE parsing args so misuse fails loud, early.
+# Legacy Flow C (compile an aarch64-windows-msvc .dll with Visual Studio) is NO LONGER
+# SUPPORTED: setup no longer installs Visual Studio, and the DLC flow (run_pipeline.py)
+# replaces it. Fail loud and early, before parsing args.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _host_arch import detect_host_os  # noqa: E402
-
-_HOST_OS = detect_host_os()
-if _HOST_OS != "windows-arm64":
-    print(f"[ERROR] run_pipeline_legacy.py (Flow C, DLL path) requires "
-          f"windows-arm64; current host is {_HOST_OS}.")
-    print("[ERROR] Flow C builds an aarch64 .dll via qnn-model-lib-generator + "
-          "VS ARM64 and loads it in-process; neither works on x64/Linux hosts.")
-    print("[ERROR] Use the default run_pipeline.py (Flow A: ONNX -> DLC -> .bin) instead.")
-    sys.exit(2)
+print("[ERROR] run_pipeline_legacy.py (Flow C, DLL path) is no longer supported.")
+print("[ERROR] Use run_pipeline.py (Flow A: ONNX -> DLC -> .bin) instead; it needs no Visual Studio.")
+sys.exit(2)
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +183,7 @@ def init_vs_arm64(vcvarsall: str, vc_targets_path: str) -> None:
         print(f"[ERROR] vcvarsall.bat not found: {vcvarsall!r}")
         print("[ERROR] VS ARM64 environment cannot be initialized.")
         print("[ERROR] Install Visual Studio 2022 Community (not BuildTools) and")
-        print("[ERROR] re-run Setup.bat to update data/config/qairt_env.json.")
+        print("[ERROR] re-run Setup.bat --builder to update data/config/qairt_env.json.")
         sys.exit(1)
 
     print(f"[INFO] Initializing VS ARM64 env from: {vcvarsall}")
@@ -253,7 +253,7 @@ def apply_qairt_env(cfg: dict) -> tuple:
         print("  This path comes from qairt_env.json (qairt_sdk_root) or the")
         print("  QAIRT_SDK_ROOT env var. It likely points at an old SDK version")
         print("  that has since been upgraded/removed.")
-        print("  Fix: re-run Setup.bat to refresh")
+        print("  Fix: re-run Setup.bat --builder to refresh")
         print("  data\\config\\qairt_env.json with the installed SDK path.")
         sys.exit(2)
 
@@ -745,11 +745,11 @@ def main():
     # which hides the real root cause. Give an actionable message instead.
     if not cfg:
         print("[ERROR] 未找到 QAIRT 配置文件 data/config/qairt_env.json。")
-        print("[ERROR] 该文件由 Setup.bat 的 Step 8.6 生成。最常见原因是 Setup.bat")
-        print("[ERROR] 的 Step 8（含约 2GB 的 QAIRT SDK 下载）未完整执行就中断了，")
+        print("[ERROR] 该文件由 Setup.bat --builder 的 Step 8.6 生成。最常见原因是未带 --builder 运行 Setup.bat，或")
+        print("[ERROR] Step 8（含约 2GB 的 QAIRT SDK 下载）未完整执行就中断了，")
         print("[ERROR] 因此从未生成此配置（连 data/config 目录都不存在）。")
         print("[ERROR] 解决办法（任选其一）：")
-        print("[ERROR]   1) 重新运行 Setup.bat（不要带 --no-builder），等它跑完整个")
+        print("[ERROR]   1) 运行 Setup.bat --builder，等它跑完整个")
         print("[ERROR]      Step 8（SDK 下载较慢，支持断点续传，请耐心等到打印")
         print("[ERROR]      '[OK] qairt_env.json generated' 为止）；")
         print("[ERROR]   2) 仅生成配置（无需重下 SDK）：")
@@ -782,7 +782,7 @@ def main():
     sdk, python_x64 = apply_qairt_env(cfg)
     if not sdk:
         print("[ERROR] QAIRT_SDK_ROOT not found in config or environment.")
-        print("  Run Setup.bat, or ensure data/config/qairt_env.json exists.")
+        print("  Run Setup.bat --builder, or ensure data/config/qairt_env.json exists.")
         sys.exit(1)
 
     print(f"[INFO] SDK    = {sdk}")

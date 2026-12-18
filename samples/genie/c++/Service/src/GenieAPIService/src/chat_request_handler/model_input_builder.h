@@ -1,4 +1,4 @@
-﻿//==============================================================================
+//==============================================================================
 //
 // Copyright (c) 2025, Qualcomm Innovation Center, Inc. All rights reserved.
 //
@@ -15,12 +15,105 @@
 #include <nlohmann/json.hpp>
 #include "prompt_optimizer.h"
 #include "prompt_stats_helper.h"
+#include "log_table.h"
 #include "message_pre_filter.h"
 #include "long_text_summarizer.h"
 #include "summary_cache.h"
-
+#include "task_memo_builder.h"
+#include "task_memo_doc_scan.h"
+#include "prompt_ledger.h"
+#include "session_continuity.h"
+#include "tool_call_circuit_breaker_store.h"
+#include "tool_call_repetition_store.h"
+#include "../response/repeat_gate.h"
+#include <chrono>
+#include <deque>
+#include <functional>
+#include <iosfwd>
+#include <mutex>
+#include <regex>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
 
 using json = nlohmann::ordered_json;
+
+inline bool ShouldForceAllowAfterConsecutiveBlocks(int consecutive_block_count, int max_consecutive_block)
+{
+    return max_consecutive_block > 0 && consecutive_block_count >= max_consecutive_block;
+}
+
+inline bool ComputeForcedUnblockFromStreak(int &block_streak, int max_consecutive_block)
+{
+    ++block_streak;
+    if (ShouldForceAllowAfterConsecutiveBlocks(block_streak, max_consecutive_block))
+    {
+        block_streak = 0;
+        return true;
+    }
+    return false;
+}
+
+inline std::string BuildCycleRepeatSignature(const std::vector<std::string> &keys, size_t window)
+{
+    if (window == 0 || keys.empty() || keys.back().empty())
+        return "";
+    const size_t begin = keys.size() > window ? keys.size() - window : 0;
+    const size_t last = keys.size() - 1;
+    if (std::find(keys.begin() + begin, keys.begin() + last, keys.back()) == keys.begin() + last)
+        return "";
+    return "cycle:" + std::to_string(std::hash<std::string>{}(keys.back()));
+}
+
+inline bool IsReserveEligibleThinkReason(const std::string &reason)
+{
+    return reason == "new_failure" || reason == "changed_failure" || reason == "error_repeated" ||
+           reason == "near_repeat" || reason.rfind("repeat_count", 0) == 0;
+}
+
+inline bool TryConsumeFailureThinkReserve(int &reserve_used, int reserve_limit)
+{
+    if (reserve_limit <= 0 || reserve_used >= reserve_limit)
+        return false;
+    ++reserve_used;
+    return true;
+}
+
+inline std::string ComposeTaskMemoNotes(bool memo_body_embedded, const std::string &standalone_redundant,
+                                        const std::string &consecutive_failure)
+{
+    return (memo_body_embedded ? std::string() : standalone_redundant) + consecutive_failure;
+}
+
+inline std::string ExtractLatestAssistantReadRef(const json &messages)
+{
+    if (!messages.is_array())
+        return "";
+    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+        if (!it->is_object() || it->value("role", "") != "assistant")
+            continue;
+        if (it->contains("tool_calls") && (*it)["tool_calls"].is_array()) {
+            const auto &calls = (*it)["tool_calls"];
+            for (auto call = calls.rbegin(); call != calls.rend(); ++call) {
+                if (!call->is_object() || !call->contains("function") || !(*call)["function"].is_object())
+                    continue;
+                const auto &fn = (*call)["function"];
+                if (!fn.contains("name") || !fn["name"].is_string())
+                    continue;
+                std::string args = "{}";
+                if (fn.contains("arguments"))
+                    args = fn["arguments"].is_string() ? fn["arguments"].get<std::string>() : fn["arguments"].dump();
+                const std::string ref = TaskMemoBuilder::ExtractReadToolPath(
+                    "<tool_call>\n{\"name\": \"" + fn["name"].get<std::string>() + "\", \"arguments\": " + args +
+                    "}\n</tool_call>");
+                if (!ref.empty())
+                    return ref;
+            }
+        }
+        return TaskMemoBuilder::ExtractReadToolPath(get_json_value<std::string>(*it, "content", ""));
+    }
+    return "";
+}
 
 class ModelInputBuilder
 {
@@ -29,21 +122,23 @@ public:
         : chat_history_{chat_history},
           instance_config_{instance_config},
           context_{instance_config_->i_model_config_.get_genie_model_handle().lock()},
-          optimizer_{instance_config_->i_model_config_, context_.get()},
-          pre_filter_{instance_config_->i_model_config_, context_.get()}
+          optimizer_{instance_config_->i_model_config_, context_.get(), instance_config_->get_context_size()},
+          pre_filter_{instance_config_->i_model_config_, context_.get()},
+          task_memo_builder_{instance_config_->i_model_config_.GetPromptOptimizationConfig().task_memo,
+                              *instance_config_,
+                              &TaskMemoStore::GetInstance(),
+                              [this](const std::string& prompt) -> std::string { return this->RunSummarizationInference(prompt); }}
     {
         request_data_ = request_data;
     }
 
-    // is_alive_fn：可选的连接存活检测回调，用于 Phase -1 摘要推理期间检测客户端是否断开。
-    // stream 路径传入 [&sink]() { return sink.is_writable(); }，非 stream 路径传入 nullptr。
+    void ForceThinkOnNextBuild() { force_think_ = true; }
+
     ModelInput &Build(json &data, bool &is_tool,
                       std::function<bool()> is_alive_fn = nullptr)
     {
         Reset();
 
-        // Sanitize incoming message contents to prevent null bytes (\0)
-        // and other control characters from causing truncation or memory issues
         if (data.contains("messages") && data["messages"].is_array()) {
             for (auto& e : data["messages"]) {
                 if (e.contains("content") && e["content"].is_string()) {
@@ -54,10 +149,6 @@ public:
             }
         }
 
-        // 修复：检查 messages 字段是否存在且为 array，避免对 null/非 array 类型迭代触发异常
-        // 注意：第50行的 sanitize 循环已经检查了 data.contains("messages") && data["messages"].is_array()，
-        // 但如果 messages 不存在，第50行的检查会跳过 sanitize，而此处的迭代仍会执行，
-        // 对 null 类型的 json 迭代会触发 type_error.302
         if (!data.contains("messages") || !data["messages"].is_array()) {
             throw ReportError{std::string{"messages field is missing or not an array in request"}};
         }
@@ -66,6 +157,8 @@ public:
         {
             if (e["role"] == "user")
             {
+                model_input_.image_.clear();
+                model_input_.audio_.clear();
                 json &user_content = e["content"];
                 if (user_content.is_string())
                 {
@@ -126,25 +219,32 @@ public:
             model_input_.text_ = "What is this img or audio describe?";
         }
 
-        if (!model_input_.image_.empty() || !model_input_.audio_.empty())
+        const bool has_media = !model_input_.image_.empty() || !model_input_.audio_.empty();
+        const bool last_message_is_user = !data["messages"].empty()
+                                          && get_json_value(data["messages"].back(), "role", BLANK_STRING) == "user";
+        if (has_media && last_message_is_user && context_ && context_->SupportsMultimodalInput())
         {
             return model_input_;
         }
+        if (has_media)
+        {
+            const std::string reason = last_message_is_user
+                ? "active model does not support multimodal input"
+                : "last message is not a user message";
+            My_Log{My_Log::Level::kWarning}
+                << "[Multimodal] Dropping image/audio input because " << reason
+                << "; continuing with the text prompt" << std::endl;
+            model_input_.image_.clear();
+            model_input_.audio_.clear();
+        }
 
-        // 修复：使用 instance_config_（per-model 的 ModelInstanceConfig）而非 model_config_（全局 IModelConfig）
-        // 在多模型场景下，model_config_ 的 get_prompt_type()/context_size() 等方法读取的是
-        // 全局 IModelConfig 的状态（即最后加载的单模型），会导致所有请求使用同一个模型的配置，
-        // 破坏多模型路由的正确性。
         bool is_harmony = (instance_config_->get_prompt_type() == PromptType::Harmony);
 
-        // 为输出预留空间：取 minOutputNum 和 output_reserve_ratio 中的较大值
-        // output_reserve_ratio 从 service_config.json 的 prompt_optimization 节加载（默认 0.20）
         const auto& po_cfg = instance_config_->i_model_config_.GetPromptOptimizationConfig();
         int min_output = instance_config_->getminOutputNum();
         int reserved_output = std::max(min_output,
                                        (int)(instance_config_->get_context_size() * po_cfg.output_reserve_ratio));
         int contextSize = instance_config_->get_context_size() - reserved_output;
-
 
         My_Log{}.original(true) << "\n";
         if(instance_config_)
@@ -152,20 +252,19 @@ public:
                                       << " tokens, Reserved: " << reserved_output
                                       << " tokens, Available: " << contextSize << " tokens" << std::endl;
 
-        // ── 长文本摘要化 ──────────────────────────────────────────
-        // 在 prompt 构建前，对超长 user 消息和末尾 tool 消息链执行 Map-Reduce 摘要，
-        // 以减少本地输入溢出概率。摘要失败时静默降级，保留原文继续走现有流程。
         {
-            const auto& sum_cfg = po_cfg.long_text_summarization;
-            if (instance_config_->IsStatelessMode()
-                    && sum_cfg.enabled
+            auto sum_cfg = po_cfg.long_text_summarization;
+            if (context_ && context_->UsesCrossRequestPrefixCache())
+            {
+                sum_cfg.summarize_tool_responses = false;
+            }
+            if (sum_cfg.enabled
+                    && (sum_cfg.summarize_user_messages || sum_cfg.summarize_tool_responses)
                     && data.contains("messages")
                     && data["messages"].is_array())
             {
                 auto infer_fn = [this, &is_alive_fn](const std::string& prompt) -> std::string {
-                    // 将 is_alive_fn 作为 prefill heartbeat 传入：
-                    // 在摘要推理的 prefill 阶段（处理 prompt token 期间）定期调用，
-                    // 向客户端发送保活帧，防止 httpx read 超时（默认 300s）。
+
                     ContextBase::PrefillHeartbeatCallback heartbeat = nullptr;
                     if (is_alive_fn) {
                         heartbeat = [&is_alive_fn]() -> bool {
@@ -181,10 +280,31 @@ public:
                     &SummaryCache::GetInstance(),
                     infer_fn,
                     static_cast<size_t>(contextSize),
-                    is_alive_fn  // 连接存活检测：stream 路径传入 sink.is_writable()，非 stream 为 nullptr
+                    is_alive_fn
                 );
 
-                summarizer.ProcessMessages(data["messages"]);
+                last_ledger_.summarized = summarizer.ProcessMessages(data["messages"]);
+            }
+        }
+
+        if (data.contains("tools") && data["tools"].is_array() && !data["tools"].empty())
+        {
+            const auto &repair_cfg = instance_config_->i_model_config_.GetToolCallRepairConfig();
+            if (repair_cfg.enabled)
+            {
+                const std::string session_key = TaskMemoBuilder::ComputeFirstMsgKey(data["messages"]);
+                const std::string cb_key = ToolCallCircuitBreakerStore::MakeKey(session_key, instance_config_->get_model_name());
+                if (ToolCallCircuitBreakerStore::GetInstance().ShouldDowngradeToolDeclaration(cb_key))
+                {
+                    My_Log{My_Log::Level::kWarning}
+                        << "[ToolCallRepair][CircuitBreaker] session+model '" << cb_key
+                        << "' tripped consecutive Layer3 threshold; downgrading this request by "
+                           "skipping tool declaration injection (model will not be told it can call tools)."
+                        << std::endl;
+                    data["tools"] = json::array();
+
+                    ToolCallCircuitBreakerStore::GetInstance().RecordSuccess(cb_key);
+                }
             }
         }
 
@@ -200,6 +320,10 @@ public:
         }
         return model_input_;
     }
+
+    const PromptLedger &GetLedger() const { return last_ledger_; }
+
+    SkillMappings GetRuntimeSkillMappings() const { return optimizer_.GetLastStats().runtime_skill_mappings; }
 
 private:
     void ProcessArray(const json &user_content)
@@ -307,18 +431,15 @@ private:
         model_input_.audio_ = get_value(user_content, "audio");
     }
 
-    // 根据 is_stateless_mode 分岔：无状态模式下对系统提示词与工具定义做压缩优化，否则原样使用。
-    // raw_tools_str 输出未经优化的原始 tools JSON 字符串，供调用方后续调试统计使用。
-    void PrepareOptimizedSystemAndToolPrompt(bool is_stateless_mode, const json &tools, int contextSize, bool &is_tool,
+    void PrepareOptimizedSystemAndToolPrompt(const json &tools, int contextSize, bool &is_tool,
                                               std::string &systemDefaultPrompt, std::string &raw_tools_str)
     {
-        // 优化系统提示词（在 PreFilterMessages 之前，只在 is_stateless_mode 时执行）
-        if (is_stateless_mode)
+
         {
-            My_Log{My_Log::Level::kDebug} << "[Optimization] Enabled (n=-1)" << std::endl;
+            My_Log{My_Log::Level::kDebug} << "[Optimization] Enabled" << std::endl;
 
             AgentType agentType = DetectAgentTypeAndLog(systemDefaultPrompt, "Optimization");
-            // 将 agent 类型写入 ModelInput，供底层推理日志标记使用
+
             model_input_.agent_type_ = (agentType == AgentType::MAIN_AGENT) ? "main" : "sub";
 
             if (agentType == AgentType::SUBAGENT) {
@@ -328,10 +449,12 @@ private:
             }
 
             auto stats = optimizer_.GetLastStats();
-            My_Log{My_Log::Level::kInfo} << "[Optimization] System prompt savings: " << stats.savings_percent << "%" << std::endl;
+            My_Log{My_Log::Level::kInfo} << "[Optimization] System prompt rebuilt: original="
+                                         << stats.original_tokens << " tok, rebuilt="
+                                         << stats.optimized_tokens << " tok, delta="
+                                         << -stats.savings_percent << "%" << std::endl;
         }
 
-        // 必须在 PreFilterMessages 之前处理工具定义，确保 token 预算计算包含工具定义的 tokens
         std::string userToolsPrompt = "";
         if (tools.is_array() && !tools.empty())
         {
@@ -340,56 +463,105 @@ private:
             userToolsPrompt = raw_tools_str;
         }
 
-        // 处理工具定义（如果存在），提前优化并追加到 systemDefaultPrompt，
-        // 用于 PreFilterMessages 的 token 计算
         if (is_tool && !userToolsPrompt.empty()) {
-            // [Refactor] 从 instance_config 获取工具提示词模板
+
             std::string tool_tmpl = instance_config_->get_tool_prompt_template();
 
-            if (is_stateless_mode) {
-                // 用剩余预算（contextSize 减去 identity/system 部分已占用的 token 数）
-                // 作为工具部分压缩的硬上限，确保 systemDefaultPrompt 组合后始终 < contextSize
-                size_t identity_tokens = context_->TokenLength(systemDefaultPrompt);
-                size_t tools_budget = (static_cast<size_t>(std::max(contextSize, 0)) > identity_tokens)
-                                     ? static_cast<size_t>(contextSize) - identity_tokens : 0;
-                userToolsPrompt = optimizer_.OptimizeToolsPrompt(userToolsPrompt, tool_tmpl, tools_budget);
-            } else {
-                userToolsPrompt = str_replace(tool_tmpl, "{tool_descs}", userToolsPrompt);
-            }
+            size_t identity_tokens = context_->TokenLength(systemDefaultPrompt);
+            size_t tools_budget = (static_cast<size_t>(std::max(contextSize, 0)) > identity_tokens)
+                                 ? static_cast<size_t>(contextSize) - identity_tokens : 0;
+            userToolsPrompt = optimizer_.OptimizeToolsPrompt(userToolsPrompt, tool_tmpl, tools_budget, request_data_);
             userToolsPrompt += "\n\n";
             systemDefaultPrompt += userToolsPrompt;
         }
     }
 
-    // 根据 is_stateless_mode 分岔：无状态模式下先做 PreFilterMessages 压缩过滤再 FitMessagesToContext 适配，
-    // 否则原样收集消息、直接写入 chat_history_。msg 会被就地更新为过滤后的消息列表。
-    OptimizedMessages PrepareFilteredMessages(bool is_stateless_mode, json &msg, const std::string &systemDefaultPrompt, int contextSize)
+    OptimizedMessages PrepareFilteredMessages(json &msg, const std::string &systemDefaultPrompt, int contextSize)
     {
-        // ========== 消息预过滤 ==========
-        // 只在 is_stateless_mode（n==-1）时执行压缩过滤
-        if (is_stateless_mode) {
-            msg = pre_filter_.PreFilterMessages(msg, contextSize, systemDefaultPrompt, /*is_harmony=*/false, &tool_call_id_to_name_);
-        }
+
+        msg = pre_filter_.PreFilterMessages(msg, contextSize, systemDefaultPrompt, /*is_harmony=*/false, &tool_call_id_to_name_);
+
+        task_memo_builder_.RecordRepeatDetections(pre_filter_.GetRepeatDetections());
 
         std::vector<GenieChatMessage> all_messages;
-        all_messages.push_back({"user", model_input_.text_});
 
-        // 第一遍：收集所有消息
+        int last_user_msg_index = -1;
+        for (size_t i = 0; i < msg.size(); ++i) {
+            if (get_json_value(msg[i], "role", BLANK_STRING) == "user") {
+                last_user_msg_index = static_cast<int>(i);
+            }
+        }
+
+        auto compute_tool_call_signature = [](const json& element) {
+            return TaskMemoBuilder::AssistantToolCallSignature(element);
+        };
+        const json& raw_messages = request_data_.is_object() && request_data_.contains("messages")
+                && request_data_["messages"].is_array() ? request_data_["messages"] : msg;
+        std::unordered_map<std::string, size_t> raw_pin_counts;
+        std::unordered_map<std::string, size_t> filtered_pin_counts;
+        std::unordered_map<std::string, size_t> pin_ordinal_offsets;
+        std::unordered_map<std::string, size_t> pin_ordinal_seen;
+        for (const auto& element : raw_messages) {
+            if (get_json_value(element, "role", BLANK_STRING) == "assistant") {
+                const std::string signature = compute_tool_call_signature(element);
+                if (!signature.empty())
+                    ++raw_pin_counts[signature];
+            }
+        }
+        for (const auto& element : msg) {
+            if (get_json_value(element, "role", BLANK_STRING) == "assistant") {
+                const std::string signature = compute_tool_call_signature(element);
+                if (!signature.empty())
+                    ++filtered_pin_counts[signature];
+            }
+        }
+        for (const auto& [signature, raw_count] : raw_pin_counts) {
+            const size_t filtered_count = filtered_pin_counts[signature];
+            pin_ordinal_offsets[signature] = raw_count > filtered_count ? raw_count - filtered_count : 0;
+        }
+
+        int element_index = -1;
         for (auto &element: msg)
         {
+            ++element_index;
             auto role = get_json_value(element, "role", BLANK_STRING);
             std::string content;
 
-            if (role == "assistant")
+            if (role == "user")
             {
-                // 检查是否有 tool_calls 字段（OpenAI 标准格式）
+                if (element_index == last_user_msg_index)
+                {
+
+                    all_messages.push_back({role, model_input_.text_});
+                }
+                else
+                {
+
+                    content = get_json_value(element, "content", BLANK_STRING);
+                    if (!content.empty()) {
+                        all_messages.push_back({role, content});
+                    }
+                }
+            }
+            else if (role == "assistant")
+            {
+
                 if (element.contains("tool_calls") && !element["tool_calls"].is_null() &&
                     element["tool_calls"].is_array())
                 {
                     auto converted_calls = optimizer_.ConvertOpenAIToolCalls(element["tool_calls"]);
+                    std::string pin;
+                    const std::string signature = compute_tool_call_signature(element);
+                    if (!signature.empty()) {
+                        const size_t ordinal = pin_ordinal_offsets[signature] + ++pin_ordinal_seen[signature];
+                        pin = TaskMemoBuilder::LookupPinnedConclusion(
+                            TaskMemoBuilder::ComputeFirstMsgKey(raw_messages),
+                            TaskMemoBuilder::ToolCallOrdinalKey(signature, ordinal));
+                    }
                     for (const auto& converted_content : converted_calls)
                     {
-                        all_messages.push_back({role, converted_content});
+                        all_messages.push_back({role, pin + converted_content});
+                        pin.clear();
                     }
                 }
                 else
@@ -406,28 +578,31 @@ private:
                 content = optimizer_.OptimizeToolResponse(tool_response);
                 all_messages.push_back({role, content});
             }
-            // system 消息已在前面处理，这里跳过
+
+        }
+
+        if (last_user_msg_index < 0) {
+            all_messages.push_back({"user", model_input_.text_});
         }
 
         chat_history_.Clear();
-        OptimizedMessages optimized;
-        if (is_stateless_mode) {
-            optimized = ApplyFitMessagesToContext(
-                all_messages,
-                systemDefaultPrompt,
-                contextSize,
-                "Optimization"
-            );
-            for (const auto& opt_msg : optimized.messages) {
-                chat_history_.AddMessage(opt_msg.role, opt_msg.content);
+        OptimizedMessages optimized = ApplyFitMessagesToContext(
+            all_messages,
+            systemDefaultPrompt,
+            contextSize,
+            "Optimization"
+        );
+        if (!optimized.messages.empty()) {
+            std::string memo_body = BuildTaskMemoBody();
+            if (!memo_body.empty()) {
+                size_t memo_idx = 0;
+                while (memo_idx + 1 < optimized.messages.size() && optimized.messages[memo_idx].role == "system")
+                    ++memo_idx;
+                optimized.messages[memo_idx].content = memo_body.substr(2) + "\n\n" + optimized.messages[memo_idx].content;
             }
-        } else {
-            for (const auto& msg_item : all_messages) {
-                chat_history_.AddMessage(msg_item.role, msg_item.content);
-            }
-            optimized.messages = all_messages;
-            optimized.success = true;
-            optimized.total_tokens = 0;
+        }
+        for (const auto& opt_msg : optimized.messages) {
+            chat_history_.AddMessage(opt_msg.role, opt_msg.content);
         }
 
         return optimized;
@@ -436,30 +611,33 @@ private:
     std::string BuildPrompt(json &data, bool &is_tool, int contextSize)
     {
         is_tool = false;
-        // 修复：检查 messages 字段是否存在且为 array
+
         if (!data.contains("messages") || !data["messages"].is_array()) {
             throw ReportError{std::string{"messages field is missing or not an array in BuildPrompt"}};
         }
         json msg = data["messages"];
-        // 使用 contains 检查避免 nlohmann::json 在键不存在时静默插入 null 值
+
         json tools = (data.contains("tools") && data["tools"].is_array())
                      ? data["tools"] : json::array();
 
-        // is_stateless_mode: 当 numResponse == -1（参数 n==-1）时，启用所有压缩优化逻辑
-        // 包括系统提示词优化、工具定义优化、消息预过滤（PreFilterMessages）和消息适配（FitMessagesToContext）
-        // 修复：使用 instance_config_（per-model）而非 model_config_（全局 IModelConfig）
-        bool is_stateless_mode = instance_config_->IsStatelessMode();
+        size_t ledger_messages_in = msg.size();
+        std::string ledger_raw_content_concat;
+        for (const auto& ledger_m : msg) {
+            std::string ledger_c = get_json_value(ledger_m, "content", BLANK_STRING);
+            if (!ledger_c.empty()) {
+                ledger_raw_content_concat += ledger_c;
+                ledger_raw_content_concat += "\n";
+            }
+        }
 
         std::string systemDefaultPrompt = "You are a helpful assistant.";
 
         My_Log{My_Log::Level::kDebug} << "[Context] Window size: " << instance_config_->get_context_size() << " tokens" << std::endl;
 
         systemDefaultPrompt = model_input_.system_;
-        
-        // 收集优化前统计信息（延迟打印，避免被 PreFilterMessages 日志打断）
-        // 修复：使用注入的 context_（多模型并发安全），而非 model_config_.get_genie_model_handle()
-        // 在多模型场景下，get_genie_model_handle() 返回的是全局单模型句柄，会导致所有请求
-        // 使用同一个模型句柄进行 TokenLength 计算，破坏多模型路由的正确性。
+
+        std::string ledger_system_snapshot = systemDefaultPrompt;
+
         struct BeforeOptStats {
             bool valid = false;
             json messages_snapshot;
@@ -471,8 +649,7 @@ private:
             size_t full_context_size_val = 0;
         } before_opt_stats;
         if (instance_config_->getenablePromptDebug()) {
-            // 使用注入的 context_ 引用，包装为 shared_ptr（不拥有所有权）
-            // 注意：context_ 的生命周期由 ChatRequestHandler::ChatCompletions 中的 handle（shared_ptr）保证
+
             before_opt_stats.valid = true;
             before_opt_stats.messages_snapshot = msg;
             before_opt_stats.system_prompt_snapshot = systemDefaultPrompt;
@@ -485,39 +662,122 @@ private:
             }
         }
 
-        // 优化系统提示词与工具定义（在 PreFilterMessages 之前，只在 is_stateless_mode 时压缩优化，否则原样使用）
-        std::string raw_tools_str;  // 原始 tools JSON 字符串（未经 OptimizeToolsPrompt 处理）
-        PrepareOptimizedSystemAndToolPrompt(is_stateless_mode, tools, contextSize, is_tool, systemDefaultPrompt, raw_tools_str);
+        std::string raw_tools_str;
+        PrepareOptimizedSystemAndToolPrompt(tools, contextSize, is_tool, systemDefaultPrompt, raw_tools_str);
 
-        // 必须在 PreFilterMessages 之前追加 /think 或 /no_think，
-        // 确保两阶段（PreFilterMessages 和 FitMessagesToContext）使用相同的 system prompt 进行 token 计算。
-        // 按需求：只要当前模型是 instance_config_->is_thinking_model()，无论主推理还是其它场景，
-        // 都必须统一追加 /think 或 /no_think。
-        // 注意：关闭 thinking 时不再注入 FILL_THINK 预填空 think 块——真机实测确认该预填内容会导致
-        // qwen3 系列模型在极短用户提问下退化（原样复述上一轮对话后立即结束），/no_think 单独即可正确抑制思考。
+        size_t ledger_tokens_in = context_->TokenLength(
+            ledger_system_snapshot + "\n" + ledger_raw_content_concat + raw_tools_str);
+
+        bool force_empty_think_prefill = false;
+        bool force_open_think_prefill = false;
+        std::string think_goal_reminder;
+        model_input_.think_time_budget_s_ = 0;
+        model_input_.think_force_min_floor_ = false;
+        std::vector<std::string> rethink_tools;
         if (instance_config_->is_thinking_model())
         {
-            if (instance_config_->getenableThinking())
+            bool failure_trigger = false;
+            bool forced_unblock_trigger = false;
+            bool loop_trigger = force_think_;
+            const bool always_think = instance_config_->getenableThinking();
+            const auto &at_cfg = instance_config_->i_model_config_.GetAdaptiveThinkingConfig();
+            const bool think_triggered = force_think_
+                || ShouldThinkThisTurn(&failure_trigger, &forced_unblock_trigger, &loop_trigger);
+            if (always_think || think_triggered)
             {
-                systemDefaultPrompt += "/think";
+                systemDefaultPrompt += always_think ? "/think" : "/no_think";
+                if (!always_think || (at_cfg.enabled && at_cfg.time_budget_s > 0))
+                {
+                    force_open_think_prefill = true;
+                    if (failure_trigger && at_cfg.goal_reminder_chars > 0)
+                        think_goal_reminder = BuildGoalReminder(at_cfg.goal_reminder_chars);
+                    model_input_.think_time_budget_s_ = at_cfg.time_budget_s;
+                    model_input_.think_min_tokens_ = loop_trigger ? std::max(at_cfg.min_tokens, at_cfg.loop_min_tokens) : at_cfg.min_tokens;
+                    model_input_.think_max_tokens_ = at_cfg.max_tokens;
+                    model_input_.think_ctx_reserve_ = at_cfg.ctx_reserve_tokens;
+                    model_input_.think_force_min_floor_ = forced_unblock_trigger;
+                }
             }
             else
             {
                 systemDefaultPrompt += "/no_think";
+                force_empty_think_prefill = instance_config_->is_speculative_draft_configured();
+                if (is_tool && at_cfg.enabled && at_cfg.time_budget_s > 0 && !at_cfg.rethink_tools.empty())
+                {
+                    std::string previous_tool_name;
+                    for (auto message = msg.rbegin(); message != msg.rend(); ++message)
+                    {
+                        if (!message->is_object() || message->value("role", "") != "assistant"
+                            || !message->contains("tool_calls") || !(*message)["tool_calls"].is_array())
+                            continue;
+                        const auto &tool_calls = (*message)["tool_calls"];
+                        for (auto tool_call = tool_calls.rbegin(); tool_call != tool_calls.rend(); ++tool_call)
+                        {
+                            if (!tool_call->is_object() || !tool_call->contains("function")
+                                || !(*tool_call)["function"].is_object())
+                                continue;
+                            const auto &function = (*tool_call)["function"];
+                            if (function.contains("name") && function["name"].is_string())
+                            {
+                                previous_tool_name = function["name"].get<std::string>();
+                                break;
+                            }
+                        }
+                        if (!previous_tool_name.empty())
+                            break;
+                    }
+                    if (!previous_tool_name.empty()
+                        && std::find(at_cfg.rethink_tools.begin(), at_cfg.rethink_tools.end(), previous_tool_name)
+                               == at_cfg.rethink_tools.end())
+                    {
+                        rethink_tools = at_cfg.rethink_tools;
+                        model_input_.think_min_tokens_ = at_cfg.min_tokens;
+                        model_input_.think_ctx_reserve_ = at_cfg.ctx_reserve_tokens;
+                    }
+                }
             }
         }
 
-        // 消息预过滤 + FitMessagesToContext 适配（只在 is_stateless_mode 时执行压缩，否则原样收集消息）
-        OptimizedMessages optimized = PrepareFilteredMessages(is_stateless_mode, msg, systemDefaultPrompt, contextSize);
+#if defined(_WIN32) || defined(__WIN32__) || defined(WIN32)
+        {
+            const auto &shell_hint_cfg = instance_config_->i_model_config_.GetWindowsShellHintConfig();
+            if (shell_hint_cfg.enabled && tools.is_array()
+                && model_input_.system_.find("## Host Environment") == std::string::npos
+                && systemDefaultPrompt.find("## Host Environment") == std::string::npos)
+            {
+                bool has_shell_tool = false;
+                for (const auto &tool : tools)
+                {
+                    if (!tool.contains("function") || !tool["function"].is_object())
+                        continue;
+                    const auto &func = tool["function"];
+                    std::string name;
+                    if (func.contains("name") && func["name"].is_string())
+                        name = func["name"].get<std::string>();
+                    std::string desc;
+                    if (func.contains("description") && func["description"].is_string())
+                        desc = func["description"].get<std::string>();
+                    for (const auto &kw : shell_hint_cfg.tool_keywords)
+                    {
+                        if (str_contains(name, kw) || str_contains(desc, kw))
+                        {
+                            has_shell_tool = true;
+                            break;
+                        }
+                    }
+                    if (has_shell_tool)
+                        break;
+                }
+                if (has_shell_tool)
+                    systemDefaultPrompt += "\n" + shell_hint_cfg.hint_text;
+            }
+        }
+#endif
 
-        // build model input
-        // 修复：使用 instance_config_（per-model）的 prompt template，而非 model_config_（全局 IModelConfig）
+        OptimizedMessages optimized = PrepareFilteredMessages(msg, systemDefaultPrompt, contextSize);
+
         auto &j = instance_config_->get_prompt_template();
 
-        // 修复：检查 prompt_template 是否有效（非 null 且为 object 类型）
-        // 若 prompt.json 读取失败（文件不存在、格式错误、file.good()=false 等），
-        // prompt_template 会保持 null，对 null 类型的 const json 使用字符串键会抛出 type_error.305。
-        // 此处提前检查并抛出明确的错误信息，便于诊断。
         if (!j.is_object()) {
             My_Log{My_Log::Level::kError}
                 << "[BuildPrompt] prompt_template is invalid (type=" << j.type_name()
@@ -530,16 +790,63 @@ private:
                               + "Ensure the model directory contains a valid prompt.json file."};
         }
 
+        const std::string empty_think_start = j["start"].get<std::string>() + "<think>\n\n</think>\n\n";
+        std::string start_prompt_str = j["start"].get<std::string>();
+        if (force_empty_think_prefill)
+        {
+            start_prompt_str = empty_think_start;
+        }
+        else if (force_open_think_prefill)
+        {
+            start_prompt_str += "<think>\n" + think_goal_reminder;
+        }
+        const bool stable_empty_think_history = force_empty_think_prefill
+            || (force_open_think_prefill && instance_config_->is_speculative_draft_configured());
         std::string modelInputContent = chat_history_.GetUserMessage(
                                                           str_replace(j["system"], "string", systemDefaultPrompt),
-                                                          j["start"].get<std::string>());
+                                                          start_prompt_str,
+                                                          stable_empty_think_history ? empty_think_start : std::string(),
+                                                          BuildTaskMemoNotes());
+        if (!rethink_tools.empty() && modelInputContent.size() >= start_prompt_str.size()
+            && modelInputContent.compare(modelInputContent.size() - start_prompt_str.size(),
+                                         start_prompt_str.size(), start_prompt_str) == 0)
+        {
+            const std::string rethink_start = j["start"].get<std::string>() + "<think>\n";
+            model_input_.rethink_text_ = modelInputContent.substr(0, modelInputContent.size() - start_prompt_str.size())
+                                         + rethink_start;
+        }
 
-        // 计算最终提示词的真实 token 数
-        // 修复：使用注入的 context_（多模型并发安全），而非 model_config_.get_genie_model_handle()
-        // 直接使用 context_ 引用调用 TokenLength，无需通过 weak_ptr 获取 shared_ptr
+        size_t final_tokens = context_->TokenLength(modelInputContent);
+        const long long ctx_left = static_cast<long long>(instance_config_->get_context_size())
+            - static_cast<long long>(final_tokens) - model_input_.think_ctx_reserve_;
+        if (force_open_think_prefill && !model_input_.think_force_min_floor_
+            && ctx_left < model_input_.think_min_tokens_)
+        {
+            const std::string non_think_start = (instance_config_->is_speculative_draft_configured()
+                                                 || instance_config_->getenableThinking())
+                ? empty_think_start : j["start"].get<std::string>();
+            if (modelInputContent.size() >= start_prompt_str.size()
+                && modelInputContent.compare(modelInputContent.size() - start_prompt_str.size(),
+                                             start_prompt_str.size(), start_prompt_str) == 0)
+            {
+                modelInputContent.replace(modelInputContent.size() - start_prompt_str.size(),
+                                          start_prompt_str.size(), non_think_start);
+                start_prompt_str = non_think_start;
+                force_open_think_prefill = false;
+                final_tokens = context_->TokenLength(modelInputContent);
+            }
+            model_input_.think_time_budget_s_ = 0;
+            model_input_.rethink_text_.clear();
+            My_Log{} << "[AdaptiveThinking] skip open think: ctx_left=" << ctx_left << std::endl;
+        }
+        else if (!model_input_.rethink_text_.empty() && ctx_left < model_input_.think_min_tokens_)
+        {
+            model_input_.rethink_text_.clear();
+        }
 
         {
-            size_t final_tokens = context_->TokenLength(modelInputContent);
+
+            FillLedger(ledger_tokens_in, final_tokens, ledger_messages_in, optimized);
 
             std::ostringstream log_stream;
             log_stream << "[Normal] Final prompt - Tokens: " << final_tokens;
@@ -555,8 +862,8 @@ private:
             log_stream << ", Length: " << modelInputContent.length() << " chars";
             My_Log{My_Log::Level::kInfo} << log_stream.str() << std::endl;
 
-            if (is_stateless_mode && instance_config_->getenablePromptDebug()) {
-                // 打印详细的消息列表（PreFilter 后的原始 JSON 消息，与 Harmony 路径对齐）
+            if (instance_config_->getenablePromptDebug()) {
+
                 My_Log{My_Log::Level::kInfo} << "\n========== 详细过程日志 ==========" << std::endl;
                 My_Log{My_Log::Level::kInfo} << "[PreFilter] Output message details (raw JSON, before prompt conversion, oldest to newest):" << std::endl;
                 size_t total_message_tokens_dbg = 0;
@@ -579,7 +886,6 @@ private:
                             << "Role: " << dbg_role << ", "
                             << "Tokens: " << dbg_msg_tokens;
 
-                    // 打印 tool_calls（assistant 消息）
                     if (dbg_role == "assistant" && dbg_element.contains("tool_calls") &&
                         !dbg_element["tool_calls"].is_null() && dbg_element["tool_calls"].is_array()) {
                         const auto& tcs = dbg_element["tool_calls"];
@@ -605,7 +911,6 @@ private:
                 }
                 My_Log{My_Log::Level::kInfo} << "[PreFilter] Total messages tokens: " << total_message_tokens_dbg << std::endl;
 
-                // 1. 打印优化前统计信息
                 if (before_opt_stats.valid) {
                     PromptStatsHelper::PrintBeforeOptimizationStats(
                         before_opt_stats.messages_snapshot,
@@ -616,7 +921,6 @@ private:
                         before_opt_stats.full_context_size_val);
                 }
 
-                // 2. 打印 PreFilter 优化后统计信息
                 size_t system_tokens = context_->TokenLength(systemDefaultPrompt);
                 size_t tools_tokens = 0;
                 if (!raw_tools_str.empty()) {
@@ -625,10 +929,8 @@ private:
                 PromptStatsHelper::PrintAfterPreFilterStats(msg, context_, system_tokens, contextSize, tools_tokens, &pre_filter_.GetStats(),
                                                             instance_config_->get_context_size());
 
-                // 3. 打印 FitMessagesToContext 优化后统计信息
                 ComputeAndPrintFitStats(optimized, context_, system_tokens, tools_tokens, contextSize);
 
-                // 4. 打印最终提示词统计信息
                 PromptStatsHelper::PrintFinalStats(final_tokens, modelInputContent.length(), contextSize, is_tool,
                                                    instance_config_->get_context_size());
             }
@@ -638,193 +940,146 @@ private:
         return modelInputContent;
     }
 
-    // ========== Harmony 格式构建方法 ==========
-
-    // 根据 is_stateless_mode 分岔：无状态模式下对 Harmony system/developer 消息做压缩优化（含 agent 类型检测），
-    // 否则使用标准的 HarmonyProcessor 构建未优化消息。
-    void PrepareOptimizedHarmonySystemMessages(bool is_stateless_mode, const std::string &instructions, bool has_tools,
+    void PrepareOptimizedHarmonySystemMessages(const std::string &instructions, bool has_tools,
                                                 const json &tools, const std::string &knowledge_cutoff, const std::string &current_date,
                                                 const std::string &reasoning_level, const IModelConfig &model_config,
                                                 std::string &system_msg, std::string &developer_msg)
     {
-        if (is_stateless_mode) {
-            My_Log{My_Log::Level::kDebug} << "[Harmony] System prompt optimization enabled (n=-1)" << std::endl;
+        My_Log{My_Log::Level::kDebug} << "[Harmony] System prompt optimization enabled" << std::endl;
 
-            AgentType agentType = DetectAgentTypeAndLog(instructions, "Harmony");
-            // 将 agent 类型写入 ModelInput，供底层推理日志标记使用
-            model_input_.agent_type_ = (agentType == AgentType::MAIN_AGENT) ? "main" : "sub";
+        AgentType agentType = DetectAgentTypeAndLog(instructions, "Harmony");
 
-            if (agentType == AgentType::SUBAGENT) {
-                // 子 agent：与 General 格式的 SubAgent 处理逻辑保持一致：
-                //   Step 1: OptimizeSubagentSystemPrompt 重建 Skill Catalog + Few-shot，
-                //           并通过 subagent_prompt_sections 保留原始 system prompt 中的
-                //           SubAgent 特有段落（## Workspace / ## Subagent Context / ## Runtime 等）
-                //   Step 2: 追加 Tools（TypeScript namespace 格式，与 MainAgent 相同）
-                // 注意：OptimizeHarmonyDeveloperMessage 使用 prompt_sections（MainAgent 配置），
-                //       而 OptimizeSubagentSystemPrompt 使用 subagent_prompt_sections（SubAgent 专用配置），
-                //       两者的段落过滤规则不同，不能混用。
-                system_msg = "<|start|>system<|message|>";
-                system_msg += optimizer_.OptimizeHarmonySystemMessage(
-                    knowledge_cutoff,
-                    current_date,
-                    reasoning_level,
-                    has_tools
-                );
-                system_msg += "<|end|>";
+        model_input_.agent_type_ = (agentType == AgentType::MAIN_AGENT) ? "main" : "sub";
 
-                if (has_tools || !instructions.empty()) {
-                    developer_msg = "<|start|>developer<|message|>";
-                    developer_msg += "# System Context\n\n";
-                    developer_msg += optimizer_.OptimizeSubagentSystemPrompt(instructions, request_data_);
-                    if (has_tools) {
-                        // Tool Usage Guidelines（与 OptimizeHarmonyDeveloperMessage 保持一致）
-                        const SystemContextConfig& ctx_cfg = model_config.GetSystemContextConfig();
-                        for (const auto& sec : ctx_cfg.sections) {
-                            if (!sec.enabled) continue;
-                            if (sec.title.find("Tool Usage Guidelines") != std::string::npos) {
-                                developer_msg += "\n\n" + sec.title + "\n\n";
-                                for (const auto& line : sec.lines) {
-                                    developer_msg += line + "\n";
-                                }
-                                break;
-                            }
-                        }
-                        developer_msg += "\n# Tools\n\n## functions\n\n";
-                        developer_msg += "namespace functions {\n\n";
-                        developer_msg += optimizer_.ConvertToolsToOptimizedTypeScript(tools);
-                        developer_msg += "\n} // namespace functions";
-                    }
-                    developer_msg += "<|end|>";
-                }
-            } else {
-                // 主 agent 或未知类型：使用完整优化逻辑
-                system_msg = "<|start|>system<|message|>";
-                system_msg += optimizer_.OptimizeHarmonySystemMessage(
-                    knowledge_cutoff,
-                    current_date,
-                    reasoning_level,
-                    has_tools
-                );
-                system_msg += "<|end|>";
+        if (agentType == AgentType::SUBAGENT) {
 
-                if (has_tools || !instructions.empty()) {
-                    developer_msg = "<|start|>developer<|message|>";
-                    developer_msg += optimizer_.OptimizeHarmonyDeveloperMessage(
-                        instructions,
-                        tools,
-                        request_data_
-                    );
-                    developer_msg += "<|end|>";
-                }
-            }
-
-            My_Log{My_Log::Level::kDebug} << "[Harmony] Optimization completed" << std::endl;
-        } else {
-            // 使用标准的 Harmony 格式（未优化）
-            system_msg = HarmonyProcessor::BuildSystemMessage(
+            system_msg = "<|start|>system<|message|>";
+            system_msg += optimizer_.OptimizeHarmonySystemMessage(
                 knowledge_cutoff,
                 current_date,
                 reasoning_level,
                 has_tools
             );
+            system_msg += "<|end|>";
 
             if (has_tools || !instructions.empty()) {
-                developer_msg = HarmonyProcessor::BuildDeveloperMessage(
+                developer_msg = "<|start|>developer<|message|>";
+                developer_msg += "# System Context\n\n";
+                developer_msg += optimizer_.OptimizeSubagentSystemPrompt(instructions, request_data_);
+                if (has_tools) {
+
+                    const SystemContextConfig& ctx_cfg = model_config.GetSystemContextConfig();
+                    for (const auto& sec : ctx_cfg.sections) {
+                        if (!sec.enabled) continue;
+                        if (sec.title.find("Tool Usage Guidelines") != std::string::npos) {
+                            developer_msg += "\n\n" + sec.title + "\n\n";
+                            for (const auto& line : sec.lines) {
+                                developer_msg += line + "\n";
+                            }
+                            break;
+                        }
+                    }
+                    developer_msg += "\n# Tools\n\n## functions\n\n";
+                    developer_msg += "namespace functions {\n\n";
+                    developer_msg += optimizer_.ConvertToolsToOptimizedTypeScript(tools, request_data_);
+                    developer_msg += "\n} // namespace functions";
+                }
+                developer_msg += "<|end|>";
+            }
+        } else {
+
+            system_msg = "<|start|>system<|message|>";
+            system_msg += optimizer_.OptimizeHarmonySystemMessage(
+                knowledge_cutoff,
+                current_date,
+                reasoning_level,
+                has_tools
+            );
+            system_msg += "<|end|>";
+
+            if (has_tools || !instructions.empty()) {
+                developer_msg = "<|start|>developer<|message|>";
+                developer_msg += optimizer_.OptimizeHarmonyDeveloperMessage(
                     instructions,
-                    tools
+                    tools,
+                    request_data_
                 );
+                developer_msg += "<|end|>";
             }
         }
+
+        My_Log{My_Log::Level::kDebug} << "[Harmony] Optimization completed" << std::endl;
     }
 
-    // 根据 is_stateless_mode 分岔：无状态模式下先包装 user 消息为 Harmony 格式再 FitMessagesToContext 压缩，
-    // 并把还原后的原始文本写入 chat_history_；否则原样写入历史。processed_messages 会被就地修改，
-    // messages 会被追加最终提示词片段。
-    OptimizedMessages PrepareHarmonyMessages(bool is_stateless_mode, std::vector<GenieChatMessage> &processed_messages,
+    OptimizedMessages PrepareHarmonyMessages(std::vector<GenieChatMessage> &processed_messages,
                                               const std::string &system_msg, const std::string &developer_msg,
                                               int contextSize, std::vector<std::string> &messages)
     {
-        // 应用 FitMessagesToContext 进行 Token 控制
+
         std::string full_system_prompt = system_msg + developer_msg;
 
         OptimizedMessages optimized;
         chat_history_.Clear();
-        if (is_stateless_mode) {
-            // 包装 user 消息为 Harmony 格式（用于 FitMessagesToContext 的 token 计算）
-            // 保存原始内容，避免写入 chat_history_ 时依赖字符串解包
-            std::unordered_map<size_t, std::string> user_original_content;
-            for (size_t pm_idx = 0; pm_idx < processed_messages.size(); pm_idx++) {
-                if (processed_messages[pm_idx].role == "user") {
-                    user_original_content[pm_idx] = processed_messages[pm_idx].content;
-                    processed_messages[pm_idx].content = HarmonyProcessor::BuildUserMessage(processed_messages[pm_idx].content);
-                }
-            }
 
-            optimized = ApplyFitMessagesToContext(
-                processed_messages,
-                full_system_prompt,
-                contextSize,
-                "Harmony"
-            );
+        std::unordered_map<size_t, std::string> user_original_content;
+        for (size_t pm_idx = 0; pm_idx < processed_messages.size(); pm_idx++) {
+            if (processed_messages[pm_idx].role == "user") {
+                user_original_content[pm_idx] = processed_messages[pm_idx].content;
+                processed_messages[pm_idx].content = HarmonyProcessor::BuildUserMessage(processed_messages[pm_idx].content);
+            }
+        }
 
-            // 写入 chat_history_ 时使用原始文本（非 Harmony 格式），
-            // 避免 export_to_json 等外部接口读取到 Harmony 格式内容
-            // 使用索引顺序匹配，不依赖内容相等性
-            std::vector<std::string> user_original_ordered;
-            {
-                std::vector<size_t> sorted_indices;
-                for (const auto& kv : user_original_content) {
-                    sorted_indices.push_back(kv.first);
-                }
-                std::sort(sorted_indices.begin(), sorted_indices.end());
-                for (size_t idx : sorted_indices) {
-                    user_original_ordered.push_back(user_original_content[idx]);
-                }
+        optimized = ApplyFitMessagesToContext(
+            processed_messages,
+            full_system_prompt,
+            contextSize,
+            "Harmony"
+        );
+
+        std::vector<std::string> user_original_ordered;
+        {
+            std::vector<size_t> sorted_indices;
+            for (const auto& kv : user_original_content) {
+                sorted_indices.push_back(kv.first);
             }
-            size_t total_user_in_optimized = 0;
-            for (const auto& m : optimized.messages) {
-                if (m.role == "user") total_user_in_optimized++;
+            std::sort(sorted_indices.begin(), sorted_indices.end());
+            for (size_t idx : sorted_indices) {
+                user_original_ordered.push_back(user_original_content[idx]);
             }
-            size_t dropped_user_count = (user_original_ordered.size() >= total_user_in_optimized)
-                                        ? (user_original_ordered.size() - total_user_in_optimized)
-                                        : 0;
-            size_t user_original_cursor = dropped_user_count;
-            for (const auto& opt_msg : optimized.messages) {
-                if (opt_msg.role == "user") {
-                    if (user_original_cursor < user_original_ordered.size()) {
-                        chat_history_.AddMessage(opt_msg.role, user_original_ordered[user_original_cursor]);
-                        user_original_cursor++;
-                    } else {
-                        My_Log{My_Log::Level::kWarning}
-                            << "[Harmony] user_original_ordered exhausted, storing opt_msg.content directly" << std::endl;
-                        chat_history_.AddMessage(opt_msg.role, opt_msg.content);
-                    }
+        }
+        size_t total_user_in_optimized = 0;
+        for (const auto& m : optimized.messages) {
+            if (m.role == "user") total_user_in_optimized++;
+        }
+        size_t dropped_user_count = (user_original_ordered.size() >= total_user_in_optimized)
+                                    ? (user_original_ordered.size() - total_user_in_optimized)
+                                    : 0;
+        size_t user_original_cursor = dropped_user_count;
+        for (const auto& opt_msg : optimized.messages) {
+            if (opt_msg.role == "user") {
+                if (user_original_cursor < user_original_ordered.size()) {
+                    chat_history_.AddMessage(opt_msg.role, user_original_ordered[user_original_cursor]);
+                    user_original_cursor++;
                 } else {
+                    My_Log{My_Log::Level::kWarning}
+                        << "[Harmony] user_original_ordered exhausted, storing opt_msg.content directly" << std::endl;
                     chat_history_.AddMessage(opt_msg.role, opt_msg.content);
                 }
+            } else {
+                chat_history_.AddMessage(opt_msg.role, opt_msg.content);
             }
+        }
 
-            // 5. 构建当前请求的提示词（使用优化后的消息）
-            for (const auto &msg_info : optimized.messages)
-            {
-                messages.push_back(msg_info.content);
+        for (const auto &msg_info : optimized.messages)
+        {
+            messages.push_back(msg_info.content);
+        }
+
+        if (!optimized.messages.empty()) {
+            std::string memo_section = BuildTaskMemoSection();
+            if (!memo_section.empty()) {
+                messages.push_back(HarmonyProcessor::BuildUserMessage(memo_section));
             }
-        } else {
-            // n != -1：不压缩，直接写入历史并构建提示词
-            for (const auto& msg_item : processed_messages) {
-                chat_history_.AddMessage(msg_item.role, msg_item.content);
-            }
-            // 构建提示词（需要包装 user 消息为 Harmony 格式）
-            for (const auto& msg_item : processed_messages) {
-                if (msg_item.role == "user") {
-                    messages.push_back(HarmonyProcessor::BuildUserMessage(msg_item.content));
-                } else {
-                    messages.push_back(msg_item.content);
-                }
-            }
-            optimized.messages = processed_messages;
-            optimized.success = true;
-            optimized.total_tokens = 0;
         }
 
         return optimized;
@@ -835,14 +1090,23 @@ private:
         const IModelConfig & model_config{instance_config_->i_model_config_};
         is_tool = false;
 
-        // 修复：检查 messages 字段是否存在且为 array
         if (!data.contains("messages") || !data["messages"].is_array()) {
             throw ReportError{std::string{"messages field is missing or not an array in BuildHarmonyPrompt"}};
         }
         json msg = data["messages"];
-        // 使用 contains 检查避免 nlohmann::json 在键不存在时静默插入 null 值
+
         json tools = (data.contains("tools") && data["tools"].is_array())
                      ? data["tools"] : json::array();
+
+        size_t ledger_messages_in = msg.size();
+        std::string ledger_raw_content_concat;
+        for (const auto& ledger_m : msg) {
+            std::string ledger_c = get_json_value(ledger_m, "content", BLANK_STRING);
+            if (!ledger_c.empty()) {
+                ledger_raw_content_concat += ledger_c;
+                ledger_raw_content_concat += "\n";
+            }
+        }
 
         bool has_tools = tools.is_array() && !tools.empty();
         if (has_tools) {
@@ -855,7 +1119,6 @@ private:
         std::string reasoning_level = j.value("reasoning_level", "medium");
         std::string knowledge_cutoff = j.value("knowledge_cutoff", "2024-06");
 
-        // 从消息中提取 system 指令
         std::string instructions = "You are a helpful assistant.";
         for (const auto &element: msg)
         {
@@ -868,20 +1131,17 @@ private:
             }
         }
 
-        // is_stateless_mode: 当 numResponse == -1（参数 n==-1）时，启用所有压缩优化逻辑
-        bool is_stateless_mode = instance_config_->IsStatelessMode();
+        std::string ledger_raw_tools_str = has_tools ? tools.dump() : "";
+        size_t ledger_tokens_in = context_->TokenLength(
+            instructions + "\n" + ledger_raw_content_concat + ledger_raw_tools_str);
 
         std::string system_msg;
         std::string developer_msg;
 
-        // 优化 Harmony system/developer 消息（is_stateless_mode 时压缩优化，否则使用标准 HarmonyProcessor 构建）
-        PrepareOptimizedHarmonySystemMessages(is_stateless_mode, instructions, has_tools, tools,
+        PrepareOptimizedHarmonySystemMessages(instructions, has_tools, tools,
                                                knowledge_cutoff, current_date, reasoning_level, model_config,
                                                system_msg, developer_msg);
 
-        // ========== 预扫描：建立完整的 tool_call_id → 函数名映射 ==========
-        // 必须在 PreFilterMessages 之前对原始 msg 进行扫描，确保即使后续过滤
-        // 丢弃了某些 assistant 消息，tool 消息仍能通过映射找到对应的函数名
         for (const auto &pre_element : msg)
         {
             auto pre_role = get_json_value(pre_element, "role", BLANK_STRING);
@@ -918,13 +1178,11 @@ private:
             << "[PreScan] Total tool_call_id mappings: "
             << tool_call_id_to_name_.size() << std::endl;
 
-        // 保存优化前统计所需的数据快照（msg 在 PreFilterMessages 后会被修改）
         json before_opt_msg_snapshot = msg;
-        // ========== 消息预过滤 ==========
-        // 只在 is_stateless_mode（n==-1）时执行压缩过滤
-        if (is_stateless_mode) {
-            msg = pre_filter_.PreFilterMessages(msg, contextSize, system_msg + developer_msg, /*is_harmony=*/true, &tool_call_id_to_name_);
-        }
+
+        msg = pre_filter_.PreFilterMessages(msg, contextSize, system_msg + developer_msg, /*is_harmony=*/true, &tool_call_id_to_name_);
+
+        task_memo_builder_.RecordRepeatDetections(pre_filter_.GetRepeatDetections());
 
         std::vector<std::string> messages;
         messages.push_back(system_msg);
@@ -932,25 +1190,49 @@ private:
             messages.push_back(developer_msg);
         }
 
-        // 添加历史消息
         std::vector<GenieChatMessage> all_messages;
 
-        all_messages.push_back({"user", model_input_.text_});
+        int last_user_msg_index = -1;
+        for (size_t i = 0; i < msg.size(); ++i) {
+            if (get_json_value(msg[i], "role", BLANK_STRING) == "user") {
+                last_user_msg_index = static_cast<int>(i);
+            }
+        }
+        if (last_user_msg_index < 0) {
+            all_messages.push_back({"user", model_input_.text_});
+        }
+
+        int element_index = -1;
         for (const auto &element: msg)
         {
+            ++element_index;
             auto role = get_json_value(element, "role", BLANK_STRING);
             std::string content;
 
-            if (role == "assistant")
+            if (role == "user")
             {
-                // 检查是否有 tool_calls 字段（OpenAI 标准格式）
+                if (element_index == last_user_msg_index)
+                {
+                    all_messages.push_back({role, model_input_.text_});
+                }
+                else
+                {
+                    content = get_json_value(element, "content", BLANK_STRING);
+                    if (!content.empty())
+                    {
+                        all_messages.push_back({role, content});
+                    }
+                }
+            }
+            else if (role == "assistant")
+            {
+
                 if (element.contains("tool_calls") && !element["tool_calls"].is_null() &&
                     element["tool_calls"].is_array())
                 {
                     const auto& tool_calls = element["tool_calls"];
                     size_t num_tool_calls = tool_calls.size();
 
-                    // 多工具调用：生成前言（preamble）
                     if (num_tool_calls > 1) {
                         My_Log{My_Log::Level::kDebug} << "[Tool Call] Multiple tool calls detected: " << num_tool_calls << std::endl;
 
@@ -970,7 +1252,6 @@ private:
                         My_Log{My_Log::Level::kDebug} << "[Tool Call] Added preamble for multiple tool calls" << std::endl;
                     }
 
-                    // 转换 OpenAI 格式的工具调用为 Harmony 格式
                     for (const auto& tool_call : tool_calls)
                     {
                         std::string call_id = tool_call.value("id", "");
@@ -987,13 +1268,12 @@ private:
                             continue;
                         }
 
-                        // ========== JSON 参数验证 ==========
                         try {
                             if (!func_args.empty()) {
                                 json args_json = json::parse(func_args);
                                 My_Log{My_Log::Level::kDebug} << "[Tool Call] ✓ JSON validation passed for: " << func_name << std::endl;
                             } else {
-                                // 空参数视为有效（无参数函数）
+
                                 func_args = "{}";
                                 My_Log{My_Log::Level::kDebug} << "[Tool Call] ✓ Empty arguments, using {} for: " << func_name << std::endl;
                             }
@@ -1005,7 +1285,6 @@ private:
                             My_Log{My_Log::Level::kError}
                                 << "[Tool Call] Raw arguments: " << func_args << std::endl;
 
-                            // 尝试修复：如果参数不是 JSON，包装为字符串
                             try {
                                 json fixed_args;
                                 fixed_args["raw_input"] = func_args;
@@ -1024,19 +1303,12 @@ private:
                                 << "[Tool Call] ⚠ Tool call without ID for: " << func_name << std::endl;
                         }
 
-                        // 工具调用格式（Harmony 规范）：
-                        // 1. Analysis 通道：CoT 思考
-                        // 2. Commentary 通道：实际的工具调用
-
-                        // 1. Analysis 通道
                         std::string analysis_msg = "<|start|>assistant<|channel|>analysis<|message|>";
                         analysis_msg += "Need to use function " + func_name + ".<|end|>";
                         all_messages.push_back({role, analysis_msg});
 
                         My_Log{My_Log::Level::kDebug} << "[Tool Call] ✓ Added analysis message for: " << func_name << std::endl;
 
-                        // 2. Commentary 通道（工具调用）
-                        // 格式要求："to=functions.xxx" 后面必须有空格，"<|constrain|>" 后紧跟 "json"
                         std::string commentary_msg = "<|start|>assistant<|channel|>commentary to=functions.";
                         commentary_msg += func_name;
                         commentary_msg += " <|constrain|>json";
@@ -1053,7 +1325,7 @@ private:
                     content = get_json_value(element, "content", BLANK_STRING);
                     if (!content.empty())
                     {
-                        // 检测是否已经是有效的 Harmony 格式
+
                         bool is_valid_harmony = false;
 
                         if (content.find("<|start|>assistant") != std::string::npos &&
@@ -1073,7 +1345,7 @@ private:
                         }
                         else
                         {
-                            // 转换为 Harmony 格式（final 通道）
+
                             std::string harmony_msg = HarmonyProcessor::BuildAssistantMessage(
                                 "final", content
                             );
@@ -1090,13 +1362,12 @@ private:
                 {
                     std::string tool_name;
 
-                    // 策略 1：优先从 name 字段获取（OpenAI 标准字段）
                     if (element.contains("name") && element["name"].is_string())
                     {
                         tool_name = element["name"].get<std::string>();
                         My_Log{My_Log::Level::kDebug} << "[Tool Response] Using tool name from 'name' field: " << tool_name << std::endl;
                     }
-                    // 策略 2：从 tool_call_id 映射获取（备用方案）
+
                     else if (element.contains("tool_call_id") && element["tool_call_id"].is_string())
                     {
                         std::string call_id = element["tool_call_id"].get<std::string>();
@@ -1114,7 +1385,6 @@ private:
                         }
                     }
 
-                    // 两种策略都失败时，使用默认工具名称（容错处理）
                     if (tool_name.empty())
                     {
                         tool_name = "unknown_tool";
@@ -1149,7 +1419,6 @@ private:
                         }
                     }
 
-                    // 检查是否已经是 Harmony 格式
                     if (content.find("<|start|>functions.") != std::string::npos)
                     {
                         all_messages.push_back({role, content});
@@ -1157,11 +1426,9 @@ private:
                     }
                     else
                     {
-                        // [SpawnGuard] 检测 sessions_spawn 异步响应，注入强制等待指令（Harmony 路径）
-                        // 复用 PromptOptimizer::InjectSpawnGuard，与 General 格式路径共享同一实现
+
                         std::string content_for_harmony = optimizer_.InjectSpawnGuard(content);
 
-                        // 转换为 Harmony 格式
                         std::string harmony_msg = HarmonyProcessor::BuildToolMessage(
                             tool_name,
                             content_for_harmony
@@ -1171,15 +1438,8 @@ private:
                     }
                 }
             }
-            // system 消息已经在 developer 中处理，跳过
-        }
 
-        // ========== CoT 管理逻辑 ==========
-        // 根据 Harmony 规范：
-        // 1. 工具调用场景：保留 analysis 通道（CoT）
-        // 2. 一般对话场景：丢弃 analysis 通道，只保留 final 通道
-        //
-        // 单次正向扫描状态机（O(n)）识别所有工具调用序列的范围
+        }
 
         std::vector<GenieChatMessage> processed_messages;
 
@@ -1195,12 +1455,10 @@ private:
         size_t range_start = 0;
         size_t range_end   = 0;
 
-        // 判断 assistant 消息是否是 analysis 消息
         auto is_analysis_msg = [](const std::string& content) -> bool {
             return content.find("<|channel|>analysis") != std::string::npos;
         };
-        // 判断 assistant 消息是否是 preamble 消息
-        // preamble：commentary 通道但不含 to=functions.（多工具调用前言）
+
         auto is_preamble_msg = [](const std::string& content) -> bool {
             return content.find("<|channel|>commentary") != std::string::npos &&
                    content.find("to=functions.") == std::string::npos;
@@ -1332,8 +1590,6 @@ private:
             }
         }
 
-        // 第二遍：根据范围应用 CoT 规则
-        // 预构建 in_range / is_endpoint 标志数组（O(n)）
         std::vector<bool> msg_in_range(all_messages.size(), false);
         std::vector<bool> msg_is_endpoint(all_messages.size(), false);
         for (const auto& range : tool_call_ranges) {
@@ -1350,15 +1606,13 @@ private:
             bool is_range_endpoint  = msg_is_endpoint[i];
 
             if (msg_info.role == "tool") {
-                // 工具响应：始终保留完整消息
+
                 processed_messages.push_back(msg_info);
                 My_Log{My_Log::Level::kDebug} << "[CoT] Tool response at index " << i << ": keeping full message" << std::endl;
             }
             else if (msg_info.role == "assistant") {
                 if (in_tool_call_range) {
-                    // 工具调用范围内的 assistant 消息：
-                    // 1. 工具调用相关消息（analysis/commentary/preamble）：保留完整消息
-                    // 2. 范围终点的处理工具结果消息（final 通道回复）：只保留 final 通道
+
                     bool is_tool_related = IsToolCallMessage(msg_info.content) ||
                                           msg_info.content.find("<|channel|>analysis") != std::string::npos ||
                                           (msg_info.content.find("<|channel|>commentary") != std::string::npos &&
@@ -1375,26 +1629,26 @@ private:
                             My_Log{My_Log::Level::kDebug} << "[CoT] Tool-result assistant at range endpoint " << i
                                     << ": keeping only final channel" << std::endl;
                         } else {
-                            // 如果没有 final 通道，保留原始消息（向后兼容）
+
                             processed_messages.push_back(msg_info);
                             My_Log{My_Log::Level::kDebug} << "[CoT] Tool-result assistant at range endpoint " << i
                                     << ": no final channel found, keeping original" << std::endl;
                         }
                     } else {
-                        // 范围内的其他 assistant 消息（保留完整消息作为兜底）
+
                         processed_messages.push_back(msg_info);
                         My_Log{My_Log::Level::kDebug} << "[CoT] In-range assistant at index " << i
                                 << ": keeping full message (fallback)" << std::endl;
                     }
                 } else {
-                    // 一般 assistant 响应：只保留 final 通道
+
                     std::string final_only = ExtractFinalChannel(msg_info.content);
                     if (!final_only.empty()) {
                         processed_messages.push_back({msg_info.role, final_only});
                         My_Log{My_Log::Level::kDebug} << "[CoT] Regular assistant at index " << i
                                 << ": keeping only final channel" << std::endl;
                     } else {
-                        // 如果没有 final 通道，保留原始消息（向后兼容）
+
                         processed_messages.push_back(msg_info);
                         My_Log{My_Log::Level::kDebug}
                             << "[CoT] Regular assistant at index " << i
@@ -1403,32 +1657,26 @@ private:
                 }
             }
             else {
-                // user 消息：直接添加
+
                 processed_messages.push_back(msg_info);
             }
         }
 
-        // 应用 FitMessagesToContext 进行 Token 控制（is_stateless_mode 时压缩，否则原样写入历史）
-        OptimizedMessages optimized = PrepareHarmonyMessages(is_stateless_mode, processed_messages,
+        OptimizedMessages optimized = PrepareHarmonyMessages(processed_messages,
                                                               system_msg, developer_msg, contextSize, messages);
 
-        // 6. 添加 assistant 起始标记
-        messages.push_back("<|start|>assistant");
+        messages.push_back(instance_config_->getenableThinking()
+            ? "<|start|>assistant<|channel|>analysis<|message|>"
+            : "<|start|>assistant");
 
-        // 7. 合并所有消息
         std::string result;
         for (const auto &harmony_part : messages) {
             result += harmony_part;
         }
 
-        // 8. 计算最终提示词的真实 token 数
-        // 修复：使用注入的 context_（多模型并发安全），而非 model_config_.get_genie_model_handle()
-        // 在多模型场景下，get_genie_model_handle() 返回的是全局单模型句柄，会导致所有请求
-        // 使用同一个模型句柄进行 TokenLength 计算，破坏多模型路由的正确性。
-        if (is_stateless_mode && instance_config_->getenablePromptDebug()) {
-            // 包装 context_ 为非拥有 shared_ptr，传给需要 shared_ptr 参数的统计辅助函数
+        size_t ledger_final_tokens = context_->TokenLength(result);
+        if (instance_config_->getenablePromptDebug()) {
 
-            // 打印详细的消息列表（PreFilter 后的原始 JSON 消息）
             My_Log{My_Log::Level::kInfo} << "\n========== 详细过程日志 ==========" << std::endl;
             My_Log{My_Log::Level::kInfo} << "[PreFilter] Output message details (raw JSON, before Harmony conversion, oldest to newest):" << std::endl;
             size_t total_message_tokens = 0;
@@ -1479,8 +1727,6 @@ private:
             }
             My_Log{My_Log::Level::kInfo} << "[PreFilter] Total messages tokens: " << total_message_tokens << std::endl;
 
-            // 统一打印所有统计信息
-            // 1. 打印优化前统计信息
             if (context_) {
                 PromptStatsHelper::PrintBeforeOptimizationStatsForHarmony(
                     before_opt_msg_snapshot, optimizer_, context_, contextSize,
@@ -1488,7 +1734,6 @@ private:
                     instructions, tools, instance_config_->get_context_size());
             }
 
-            // 2. 打印 PreFilter 优化后统计信息
             size_t system_tokens = context_->TokenLength(system_msg + developer_msg);
             size_t tools_tokens = 0;
             if (tools.is_array() && !tools.empty()) {
@@ -1498,18 +1743,46 @@ private:
             PromptStatsHelper::PrintAfterPreFilterStats(msg, context_, system_tokens, contextSize, tools_tokens, &pre_filter_.GetStats(),
                                                         instance_config_->get_context_size(), /*is_harmony=*/true);
 
-            // 3. 打印 FitMessagesToContext 优化后统计信息
             ComputeAndPrintFitStats(optimized, context_, system_tokens, tools_tokens, contextSize);
 
-            // 4. 打印最终提示词统计信息
-            size_t final_tokens = context_->TokenLength(result);
-            PromptStatsHelper::PrintFinalStats(final_tokens, result.length(), contextSize, has_tools,
+            PromptStatsHelper::PrintFinalStats(ledger_final_tokens, result.length(), contextSize, has_tools,
                                                instance_config_->get_context_size());
         }
+
+        FillLedger(ledger_tokens_in, ledger_final_tokens, ledger_messages_in, optimized);
+
         return result;
     }
 
-    // ========== 辅助函数：记录 Agent 类型检测结果日志 ==========
+    void FillLedger(size_t tokens_in, size_t tokens_out, size_t messages_in, const OptimizedMessages& optimized)
+    {
+        const auto& pf_stats = pre_filter_.GetStats();
+        const auto& opt_stats = optimizer_.GetLastStats();
+        last_ledger_.context_size = instance_config_->get_context_size();
+        last_ledger_.tokens_in = tokens_in;
+        last_ledger_.tokens_out = tokens_out;
+        last_ledger_.messages_in = messages_in;
+        last_ledger_.messages_kept = optimized.messages.size();
+        last_ledger_.messages_dropped = pf_stats.total_dropped + optimized.dropped_count;
+        last_ledger_.messages_truncated = pf_stats.truncated_count;
+        last_ledger_.tools_tier = opt_stats.tools_tier;
+        last_ledger_.tools_total = opt_stats.tools_total;
+        last_ledger_.tools_kept = opt_stats.tools_kept;
+        last_ledger_.skills_total = opt_stats.skills_total;
+        last_ledger_.skills_kept = opt_stats.skills_kept;
+        last_ledger_.skills_budget_tokens = opt_stats.skills_budget_tokens;
+        last_ledger_.skills_l2 = opt_stats.skills_l2;
+        last_ledger_.skills_l1 = opt_stats.skills_l1;
+        last_ledger_.skills_l0 = opt_stats.skills_l0;
+        last_ledger_.emergency_truncated = optimized.emergency_truncated;
+        last_ledger_.memo_active = optimized.memo_active;
+        last_ledger_.memo_confidence = optimized.memo_confidence;
+        last_ledger_.memo_refresh_count = optimized.memo_refresh_count;
+        last_ledger_.memo_pages_total = optimized.memo_pages_total;
+        last_ledger_.messages_dropped_prefix_len = pf_stats.messages_dropped_prefix_len;
+        last_ledger_.prefix_reset_reason = pf_stats.prefix_reset_reason;
+    }
+
     void LogAgentType(AgentType agentType, const std::string& context_prefix)
     {
         if (agentType == AgentType::SUBAGENT) {
@@ -1521,7 +1794,6 @@ private:
         }
     }
 
-    // ========== 辅助函数：检测 Agent 类型并记录日志 ==========
     AgentType DetectAgentTypeAndLog(const std::string& system_prompt, const std::string& context_prefix)
     {
         AgentType agentType = optimizer_.DetectAgentType(system_prompt);
@@ -1529,7 +1801,485 @@ private:
         return agentType;
     }
 
-    // ========== 辅助函数：调用 FitMessagesToContext 并统一处理错误和日志 ==========
+    std::string BuildRepeatNotesForTail() const
+    {
+        if (!request_data_.is_object() || !request_data_.contains("messages") || !request_data_["messages"].is_array())
+            return "";
+        const auto &cfg = instance_config_->i_model_config_.GetToolCallRepairConfig().redundant_call_guard;
+        if (!cfg.enabled)
+            return "";
+        const auto& messages = request_data_["messages"];
+        const std::string session_key = TaskMemoBuilder::ComputeFirstMsgKey(messages);
+        const std::string key = ToolCallRepetitionStore::MakeKey(session_key, instance_config_->get_model_name());
+        if (key.empty())
+            return "";
+
+        auto& store = ToolCallRepetitionStore::GetInstance();
+        const std::string last_signature = store.GetLastSignature(key);
+        std::string preview;
+        int ledger_total = 0;
+        bool digest_stable = true;
+        if (!last_signature.empty())
+            store.GetOutcomeSummary(key, last_signature, preview, ledger_total, digest_stable);
+
+        std::vector<std::pair<std::string, std::string>> candidates;
+
+        const int repeat_count = store.GetRepeatCount(key);
+        if (cfg.repeat_threshold > 0 && repeat_count >= cfg.repeat_threshold) {
+            int forewarn_threshold = cfg.hard_block_threshold;
+            if (!last_signature.empty()) {
+                std::vector<size_t> dropped_raw;
+                if (MessagePreFilter::GetDroppedRawIndices(session_key, messages, dropped_raw)) {
+                    const int visible_executions = static_cast<int>(RepeatGateLogic::CountVisibleExecutions(
+                        RepeatGateLogic::CollectExecutedOutcomes(messages), last_signature, dropped_raw));
+                    if (visible_executions + 1 < cfg.hard_block_threshold)
+                        forewarn_threshold = 0;
+                }
+            }
+            candidates.emplace_back("sig:" + last_signature,
+                                    TaskMemoBuilder::RenderRedundantToolCallNote(repeat_count, preview, digest_stable,
+                                                                                  forewarn_threshold));
+        }
+        const int non_contiguous_count = store.GetNonContiguousRepeatCount(key);
+        const int non_contiguous_threshold = ToolCallRepetitionStore::EffectiveNonContiguousNoticeThreshold(
+            cfg.non_contiguous_repeat_threshold, cfg.hard_block_threshold);
+        if (non_contiguous_threshold > 0 && non_contiguous_count >= non_contiguous_threshold) {
+
+            candidates.emplace_back("sig:" + last_signature,
+                                    TaskMemoBuilder::RenderNonContiguousRepeatNote(non_contiguous_count, preview,
+                                                                                    digest_stable,
+                                                                                    cfg.hard_block_threshold));
+        }
+
+        const auto entry = task_memo_builder_.Lookup(messages);
+        if (entry && entry->contains("read_files") && (*entry)["read_files"].is_object()) {
+            const std::string last_read_ref = ExtractLatestAssistantReadRef(messages);
+            std::string reread_path;
+            std::string note = TaskMemoBuilder::BuildRereadFromTopNote(last_read_ref, (*entry)["read_files"],
+                                                                       reread_path);
+            if (!note.empty())
+                candidates.emplace_back("reread:" + reread_path, note);
+        }
+        if (entry) {
+            const std::string overlap_path = entry->value("_overlap_reread_path", std::string(""));
+            size_t next_offset = 0;
+            if (!overlap_path.empty() && entry->contains("read_files") && (*entry)["read_files"].is_object()
+                    && (*entry)["read_files"].contains(overlap_path)) {
+                next_offset = task_memo_scan::NextUnreadOffset((*entry)["read_files"][overlap_path]);
+            }
+            std::string note = TaskMemoBuilder::BuildOverlapRereadNote(
+                entry->value("overlap_reread_count", 0), entry->value("overlap_reread_threshold", 0),
+                overlap_path, entry->value("_overlap_reread_range", std::string("")), next_offset);
+            if (!note.empty())
+                candidates.emplace_back("overlap:" + overlap_path, note);
+        }
+
+        const uint64_t memo_epoch = entry ? static_cast<uint64_t>(entry->value("refresh_count", (size_t) 0)) : 0;
+        for (const auto& candidate : candidates) {
+            if (candidate.second.empty())
+                continue;
+
+            uint64_t content_digest = static_cast<uint64_t>(std::hash<std::string>{}(candidate.second));
+            const bool is_reread = candidate.first.rfind("reread:", 0) == 0;
+            if (is_reread)
+                content_digest ^= (memo_epoch + 1) * 0x9E3779B97F4A7C15ULL;
+            const bool accepted = store.TryMarkNoteSlot(key, candidate.first, content_digest);
+            if (is_reread)
+                My_Log{My_Log::Level::kInfo} << "[TaskMemo] RereadFromTop note: slot=" << candidate.first
+                                             << ", refresh_count=" << memo_epoch
+                                             << ", accepted=" << (accepted ? 1 : 0) << std::endl;
+            if (accepted)
+                return "\n\n## Task Memo\n" + candidate.second;
+        }
+        return "";
+    }
+
+    std::string BuildConsecutiveToolFailureNote() const
+    {
+        if (!request_data_.is_object() || !request_data_.contains("messages") || !request_data_["messages"].is_array())
+            return "";
+        const auto &cfg = instance_config_->i_model_config_.GetToolCallRepairConfig().redundant_call_guard;
+        if (!cfg.enabled || cfg.consecutive_failure_threshold <= 0)
+            return "";
+        const auto& messages = request_data_["messages"];
+        int streak = 0;
+        std::string tool_name;
+        for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+            const json& msg = *it;
+            if (!msg.is_object())
+                break;
+            std::string role = msg.value("role", "");
+            if (role == "assistant")
+                continue;
+            if (role != "tool")
+                break;
+            std::string content = get_json_value<std::string>(msg, "content", "");
+            const bool bad = content.find_first_not_of(" \t\r\n") == std::string::npos ||
+                             TaskMemoBuilder::LooksLikeToolFailure(content);
+            if (!bad)
+                break;
+            ++streak;
+            if (tool_name.empty())
+                tool_name = msg.value("name", "");
+        }
+        if (streak < cfg.consecutive_failure_threshold)
+            return "";
+        std::ostringstream oss;
+        oss << "Note: the last " << streak << " tool result(s)"
+            << (tool_name.empty() ? "" : (" (e.g. `" + tool_name + "`)"))
+            << " came back empty or failed. Stop retrying the same approach with minor variations; "
+               "use a different tool or a path/fact you already confirmed, or report the blocker instead.\n";
+        return "\n\n## Task Memo\n" + oss.str();
+    }
+
+    std::string BuildGoalReminder(int max_chars) const
+    {
+        if (!request_data_.is_object() || !request_data_.contains("messages") || !request_data_["messages"].is_array())
+            return "";
+        const auto entry = task_memo_builder_.Lookup(request_data_["messages"]);
+        if (!entry || !entry->contains("original_goal_raw") || !(*entry)["original_goal_raw"].is_string())
+            return "";
+        std::string goal = safe_utf8_truncate((*entry)["original_goal_raw"].get<std::string>(), (size_t) max_chars, "...");
+        for (char &c : goal)
+            if (c == '\n' || c == '\r')
+                c = ' ';
+        if (goal.empty())
+            return "";
+        return "Original request: " + goal +
+               "\nKeep satisfying it, or say why it can no longer be met and ask the user before changing it.\n";
+    }
+
+    static std::string CycleToolCallKey(const json &tool_call)
+    {
+        if (!tool_call.is_object() || !tool_call.contains("function") || !tool_call["function"].is_object())
+            return "";
+        const auto &fn = tool_call["function"];
+        const std::string name = fn.value("name", std::string());
+        if (name.empty())
+            return "";
+        std::string raw_args;
+        if (fn.contains("arguments"))
+        {
+            if (fn["arguments"].is_string())
+                raw_args = fn["arguments"].get<std::string>();
+            else
+                raw_args = fn["arguments"].dump();
+        }
+        nlohmann::json parsed = nlohmann::json::parse(raw_args, nullptr, false);
+        const std::string args = parsed.is_discarded() ? raw_args : parsed.dump();
+        return name + "\x1f" + args;
+    }
+
+    static std::vector<std::string> CollectCycleToolCallKeys(const json &messages)
+    {
+        std::vector<std::string> keys;
+        if (!messages.is_array())
+            return keys;
+        for (const auto &message : messages)
+        {
+            if (!message.is_object() || message.value("role", "") != "assistant" ||
+                !message.contains("tool_calls") || !message["tool_calls"].is_array())
+                continue;
+            for (const auto &tool_call : message["tool_calls"])
+            {
+                const std::string key = CycleToolCallKey(tool_call);
+                if (!key.empty())
+                    keys.push_back(key);
+            }
+        }
+        return keys;
+    }
+
+    bool ShouldThinkThisTurn(bool *failure_trigger = nullptr, bool *forced_unblock_trigger = nullptr,
+                             bool *loop_trigger = nullptr) const
+    {
+        const auto &at_cfg = instance_config_->i_model_config_.GetAdaptiveThinkingConfig();
+        if (!at_cfg.enabled || at_cfg.time_budget_s <= 0)
+            return false;
+        if (!request_data_.is_object() || !request_data_.contains("messages") || !request_data_["messages"].is_array())
+            return false;
+        const auto &messages = request_data_["messages"];
+        if (messages.empty() || !messages.back().is_object() || messages.back().value("role", "") != "tool")
+            return false;
+        const std::string session_key = TaskMemoBuilder::ComputeFirstMsgKey(messages);
+        std::vector<std::string> recent_errors;
+        for (size_t i = messages.size(); i-- > 0 && (int) recent_errors.size() <= at_cfg.error_repeat_window;)
+        {
+            if (!messages[i].is_object())
+                continue;
+            const std::string role = messages[i].value("role", "");
+            if (role == "user")
+                break;
+            if (role == "tool")
+                recent_errors.push_back(FirstFailureLine(get_json_value<std::string>(messages[i], "content", "")));
+        }
+        struct ThinkCandidate {
+            std::string reason;
+            std::string signature;
+            bool failure;
+        };
+        std::vector<ThinkCandidate> candidates;
+        if (!recent_errors.empty() && !recent_errors[0].empty())
+        {
+            std::string failure_reason;
+            if (recent_errors.size() < 2 || recent_errors[1].empty())
+                failure_reason = "new_failure";
+            else
+            {
+                for (size_t i = 2; i < recent_errors.size(); ++i)
+                {
+                    if (recent_errors[i] == recent_errors[0])
+                    {
+                        failure_reason = "error_repeated";
+                        break;
+                    }
+                }
+                if (failure_reason.empty() && recent_errors[1] != recent_errors[0])
+                    failure_reason = "changed_failure";
+            }
+            if (!failure_reason.empty())
+                candidates.push_back({failure_reason, recent_errors[0], true});
+        }
+        if (at_cfg.near_repeat_window > 1)
+        {
+            const std::string near_tpl = NearRepeatTemplate(messages, at_cfg.near_repeat_window);
+            if (!near_tpl.empty())
+                candidates.push_back({"near_repeat", "near:" + near_tpl, false});
+        }
+
+        constexpr size_t kCycleWindow = 48;
+        const std::vector<std::string> cycle_keys = CollectCycleToolCallKeys(messages);
+        const std::string cycle_signature = BuildCycleRepeatSignature(cycle_keys, kCycleWindow);
+        if (!cycle_signature.empty())
+            candidates.push_back({"cycle_repeat", cycle_signature, false});
+        const auto &rg_cfg = instance_config_->i_model_config_.GetToolCallRepairConfig().redundant_call_guard;
+        std::string repeat_key;
+        int repeat_count = 0;
+        bool repeat_count_checked = false;
+        if (rg_cfg.enabled)
+        {
+            repeat_key = ToolCallRepetitionStore::MakeKey(session_key, instance_config_->get_model_name());
+            repeat_count = ToolCallRepetitionStore::GetInstance().GetRepeatCount(repeat_key);
+            repeat_count_checked = true;
+            if (repeat_count >= 2)
+                candidates.push_back({"repeat_count=" + std::to_string(repeat_count), "repeat:" + repeat_key, false});
+        }
+
+        struct SessionThinkState {
+            std::unordered_map<std::string, int> per_signature;
+
+            std::unordered_map<std::string, int> consecutive_block_count;
+            size_t last_think_msg_count = 0;
+            int think_turns = 0;
+            int tool_turns = 0;
+
+            int failure_reserve_used = 0;
+            ContinuityMark mark;
+        };
+        static std::mutex s_mu;
+        static LruSessionTable<SessionThinkState> s_state(512);
+        std::lock_guard<std::mutex> lk(s_mu);
+        auto &st = TouchContinuing(s_state, session_key, messages);
+        ++st.tool_turns;
+        if (repeat_count_checked && repeat_count < 2)
+        {
+            const auto it = st.per_signature.find("repeat:" + repeat_key);
+            if (it != st.per_signature.end())
+                it->second = 0;
+        }
+        bool fallback_paced = false;
+        for (const auto &candidate : candidates)
+        {
+            const bool new_signature = st.per_signature.find(candidate.signature) == st.per_signature.end();
+            const bool paced = fallback_paced || !new_signature || candidate.reason == "changed_failure";
+            int &sig_count = st.per_signature[candidate.signature];
+            std::string blocked;
+            if (at_cfg.max_per_signature > 0 && sig_count >= at_cfg.max_per_signature)
+                blocked = "signature_limit";
+            else if (paced && st.last_think_msg_count > 0 && messages.size() <= st.last_think_msg_count + 2)
+                blocked = "cooldown";
+            else if ((paced || candidate.reason == "cycle_repeat") && at_cfg.max_think_turn_share > 0.0 &&
+                     st.think_turns >= static_cast<int>(at_cfg.max_think_turn_share * st.tool_turns))
+                blocked = "turn_share";
+
+            bool forced_unblock = false;
+            bool reserve_unblock = false;
+            if (blocked == "signature_limit" || blocked == "cooldown")
+            {
+                forced_unblock = ComputeForcedUnblockFromStreak(
+                    st.consecutive_block_count[candidate.signature], at_cfg.max_consecutive_block);
+            }
+            else if (blocked == "turn_share" && IsReserveEligibleThinkReason(candidate.reason))
+            {
+
+                reserve_unblock = TryConsumeFailureThinkReserve(
+                    st.failure_reserve_used, at_cfg.reserved_failure_think_turns);
+            }
+
+            if (!blocked.empty() && !forced_unblock && !reserve_unblock)
+            {
+                My_Log{} << "[AdaptiveThinking] skip: " << candidate.reason << " blocked_by=" << blocked
+                         << " (sig_count=" << sig_count << ")" << std::endl;
+                fallback_paced = true;
+                continue;
+            }
+            if (forced_unblock)
+            {
+                My_Log{} << "[AdaptiveThinking] force-allow: " << candidate.reason << " blocked_by=" << blocked
+                         << " hit " << at_cfg.max_consecutive_block
+                         << " consecutive blocks, bypassing once and resetting streak (sig_count=" << sig_count
+                         << ")" << std::endl;
+            }
+            else
+            {
+                if (reserve_unblock)
+                {
+                    My_Log{} << "[AdaptiveThinking] reserve-allow: " << candidate.reason
+                             << " blocked_by=turn_share, drawing on the failure think reserve ("
+                             << st.failure_reserve_used << "/" << at_cfg.reserved_failure_think_turns
+                             << ")" << std::endl;
+                }
+
+                st.consecutive_block_count.erase(candidate.signature);
+            }
+            ++sig_count;
+            ++st.think_turns;
+            st.last_think_msg_count = messages.size();
+            if (failure_trigger)
+                *failure_trigger = candidate.failure;
+            if (forced_unblock_trigger)
+                *forced_unblock_trigger = forced_unblock || reserve_unblock;
+            if (loop_trigger)
+                *loop_trigger = !candidate.failure;
+            My_Log{} << "[AdaptiveThinking] enabling /think for this turn: " << candidate.reason
+                     << " (sig_count=" << sig_count << ", think_turns=" << st.think_turns
+                     << "/" << st.tool_turns << ")" << std::endl;
+            return true;
+        }
+        return false;
+    }
+
+    static std::string NearRepeatTemplate(const json &messages, int window)
+    {
+        std::vector<std::string> calls;
+        for (size_t i = messages.size(); i-- > 0 && (int) calls.size() < window;)
+        {
+            const json &m = messages[i];
+            if (!m.is_object())
+                continue;
+            const std::string role = m.value("role", "");
+            if (role == "user")
+                break;
+            if (role != "assistant" || !m.contains("tool_calls") || !m["tool_calls"].is_array() || m["tool_calls"].empty())
+                continue;
+            const json &fn = m["tool_calls"][0].value("function", json::object());
+            const json &args = fn.contains("arguments") ? fn["arguments"] : json();
+            calls.push_back(fn.value("name", "") + "\x1f" + (args.is_string() ? args.get<std::string>() : args.dump()));
+        }
+        if ((int) calls.size() < window)
+            return "";
+        size_t lcp = calls[0].size();
+        bool all_same = true;
+        for (size_t k = 1; k < calls.size(); ++k)
+        {
+            size_t n = 0;
+            while (n < lcp && n < calls[k].size() && calls[k][n] == calls[0][n])
+                ++n;
+            lcp = n;
+            all_same = all_same && calls[k] == calls[0];
+        }
+        size_t shortest = calls[0].size();
+        for (const auto &c : calls)
+            shortest = std::min(shortest, c.size());
+        if (all_same || lcp < 24 || lcp * 10 < shortest * 6)
+            return "";
+        return calls[0].substr(0, std::min<size_t>(lcp, 160));
+    }
+
+    static std::string FirstFailureLine(const std::string &content)
+    {
+        const std::string line = TaskMemoBuilder::FirstFailureLine(content);
+        std::string normalized;
+        normalized.reserve(line.size());
+        bool in_digits = false;
+        for (char c : line)
+        {
+            if (std::isdigit(static_cast<unsigned char>(c)))
+            {
+                if (!in_digits)
+                    normalized += '#';
+                in_digits = true;
+            }
+            else
+            {
+                normalized += c;
+                in_digits = false;
+            }
+        }
+        return normalized.substr(0, 160);
+    }
+
+    std::string BuildTaskMemoSection() const
+    {
+        if (!request_data_.is_object() || !request_data_.contains("messages") || !request_data_["messages"].is_array()) {
+            return "";
+        }
+        std::string consecutive_failure_note = BuildConsecutiveToolFailureNote();
+
+        std::string repeat_note = BuildRepeatNotesForTail();
+
+        auto memo_entry = task_memo_builder_.Lookup(request_data_["messages"]);
+        if (!memo_entry)
+            return repeat_note + consecutive_failure_note;
+
+        std::string rendered = TaskMemoBuilder::Render(*memo_entry);
+        if (rendered.empty())
+            return repeat_note + consecutive_failure_note;
+
+        const auto& po_cfg = instance_config_->i_model_config_.GetPromptOptimizationConfig();
+        double ratio = po_cfg.task_memo.token_budget_ratio;
+        if (ratio > 0.0 && !rendered.empty()) {
+            double bytes_per_token = EstimateCjkAwareBytesPerToken(
+                rendered, po_cfg.fidelity.cjk_bytes_per_token, po_cfg.fidelity.ascii_bytes_per_token);
+            size_t budget_bytes = static_cast<size_t>(
+                instance_config_->get_context_size() * ratio * bytes_per_token);
+            if (budget_bytes > 0 && rendered.size() > budget_bytes) {
+                rendered = TaskMemoBuilder::Render(*memo_entry, budget_bytes);
+            }
+        }
+        return "\n\n" + rendered + repeat_note + consecutive_failure_note;
+    }
+
+    std::string BuildTaskMemoBody() const
+    {
+        if (!request_data_.is_object() || !request_data_.contains("messages") || !request_data_["messages"].is_array())
+            return "";
+        auto memo_entry = task_memo_builder_.Lookup(request_data_["messages"]);
+        if (!memo_entry)
+            return "";
+        std::string rendered = TaskMemoBuilder::Render(*memo_entry);
+        if (rendered.empty())
+            return "";
+        const auto& po_cfg = instance_config_->i_model_config_.GetPromptOptimizationConfig();
+        double ratio = po_cfg.task_memo.token_budget_ratio;
+        if (ratio > 0.0 && !rendered.empty()) {
+            double bytes_per_token = EstimateCjkAwareBytesPerToken(
+                rendered, po_cfg.fidelity.cjk_bytes_per_token, po_cfg.fidelity.ascii_bytes_per_token);
+            size_t budget_bytes = static_cast<size_t>(
+                instance_config_->get_context_size() * ratio * bytes_per_token);
+            if (budget_bytes > 0 && rendered.size() > budget_bytes) {
+                rendered = TaskMemoBuilder::Render(*memo_entry, budget_bytes);
+            }
+        }
+        return "\n\n" + rendered;
+    }
+
+    std::string BuildTaskMemoNotes() const
+    {
+
+        return ComposeTaskMemoNotes(false, BuildRepeatNotesForTail(), BuildConsecutiveToolFailureNote());
+    }
+
     OptimizedMessages ApplyFitMessagesToContext(
         const std::vector<GenieChatMessage>& messages,
         const std::string& system_prompt,
@@ -1538,7 +2288,14 @@ private:
     {
         My_Log{My_Log::Level::kDebug} << "[" << log_prefix << "] Fitting messages to context..." << std::endl;
 
-        auto optimized = pre_filter_.FitMessagesToContext(messages, system_prompt, contextSize);
+        const json* raw_messages_for_memo = nullptr;
+        if (request_data_.is_object() && request_data_.contains("messages") && request_data_["messages"].is_array()) {
+            raw_messages_for_memo = &request_data_["messages"];
+        }
+
+        auto optimized = pre_filter_.FitMessagesToContext(messages, system_prompt, contextSize,
+                                                            MessageCompressionConfig(),
+                                                            raw_messages_for_memo, &task_memo_builder_);
 
         if (!optimized.success) {
             My_Log{My_Log::Level::kError}
@@ -1549,10 +2306,61 @@ private:
         My_Log{My_Log::Level::kInfo} << "[" << log_prefix << "] Success - Messages: "
                                       << optimized.messages.size()
                                       << ", Tokens: " << optimized.total_tokens << std::endl;
+        AnnotateRepeatedReads(optimized, messages);
         return optimized;
     }
 
-    // ========== 辅助方法：计算并打印 FitMessagesToContext 统计信息 ==========
+    void AnnotateRepeatedReads(OptimizedMessages& optimized, const std::vector<GenieChatMessage>& full_messages) const
+    {
+        std::unordered_set<std::string> seen_paths;
+        std::unordered_set<const GenieChatMessage*> duplicate_messages;
+        std::deque<std::string> pending_tool_calls;
+        for (const auto& m : full_messages) {
+            if (m.role == "assistant") {
+                if (m.content.find("<tool_call>") != std::string::npos ||
+                    m.content.find("to=functions.") != std::string::npos)
+                    pending_tool_calls.push_back(m.content);
+            } else if (m.role == "tool") {
+                std::string call_content;
+                if (!pending_tool_calls.empty()) {
+                    call_content = std::move(pending_tool_calls.front());
+                    pending_tool_calls.pop_front();
+                }
+                std::string path = TaskMemoBuilder::ExtractReadToolPath(call_content);
+                if (path.empty())
+                    continue;
+                if (seen_paths.count(path)) {
+                    duplicate_messages.insert(&m);
+                } else {
+                    seen_paths.insert(path);
+                }
+            }
+        }
+
+        if (optimized.messages.size() > full_messages.size())
+            return;
+        const size_t full_offset = full_messages.size() - optimized.messages.size();
+        for (size_t optimized_index = 0; optimized_index < optimized.messages.size(); ++optimized_index) {
+            auto& m = optimized.messages[optimized_index];
+            if (m.role != "tool")
+                continue;
+            const size_t full_index = full_offset + optimized_index;
+            if (full_index >= full_messages.size())
+                continue;
+            if (full_messages[full_index].role != m.role) {
+                My_Log{My_Log::Level::kWarning}
+                    << "[AnnotateRepeatedReads] Message alignment role mismatch at optimized_index="
+                    << optimized_index << std::endl;
+                continue;
+            }
+            if (duplicate_messages.count(&full_messages[full_index])) {
+                m.content += "\n\n[Note: this file was already read at an earlier turn; its result may still be "
+                             "present in the conversation or summarized in the Task Memo above. Check "
+                             "those before re-reading it unless the file may have changed since then.]";
+            }
+        }
+    }
+
     void ComputeAndPrintFitStats(
         const OptimizedMessages& optimized,
         std::shared_ptr<ContextBase> model_handle,
@@ -1560,15 +2368,13 @@ private:
         size_t tools_tokens,
         int contextSize)
     {
-        // 修复：使用 instance_config_（per-model）而非 model_config_（全局 IModelConfig）
+
         PromptStatsHelper::PrintAfterFitStatsFromOptimized(
             optimized.messages, model_handle,
             system_tokens, tools_tokens,
             contextSize, instance_config_->get_context_size());
     }
 
-    // 辅助函数 - 提取 final 通道内容
-    // 用于 CoT 管理：一般对话只保留 final 通道
     std::string ExtractFinalChannel(const std::string& harmony_msg) const
     {
         static const std::string kFinalChannelMarker = "<|channel|>final<|message|>";
@@ -1603,7 +2409,6 @@ private:
 
             std::string content = harmony_msg.substr(content_start, content_end - content_start);
 
-            // 重新构建为 final 通道消息
             result += "<|start|>assistant" + kFinalChannelMarker + content + kEndMarker;
 
             pos = content_end + end_marker_len;
@@ -1612,18 +2417,16 @@ private:
         return result;
     }
 
-    // 辅助函数 - 检测是否是工具调用消息
     bool IsToolCallMessage(const std::string& harmony_msg) const
     {
         return harmony_msg.find("to=functions.") != std::string::npos;
     }
 
-    // 获取当前日期
     std::string getCurrentDate() const
     {
         auto now = std::chrono::system_clock::now();
         auto time_t = std::chrono::system_clock::to_time_t(now);
-        // 使用线程安全版本替代 std::localtime（std::localtime 在多线程下存在数据竞争）
+
         std::tm tm{};
 #ifdef _WIN32
         localtime_s(&tm, &time_t);
@@ -1636,14 +2439,12 @@ private:
         return oss.str();
     }
 
-    // ── RunSummarizationInference ─────────────────────────────────────────────
-    // 为 Phase -1 摘要化执行单次同步推理。
-    // 直接构造 ModelInput 并调用 context_->Query()，不走 Build() 主流程（避免递归）。
-    // 推理失败或输出为空时返回空串，调用方保留原文。
-    //
-    // prefill_heartbeat：可选的 prefill 阶段心跳回调，在 prefill 期间定期调用。
-    // 用于在摘要推理的 prefill 阶段向客户端发送保活帧，防止 read 超时。
-    // 返回 false 表示连接已断开，应中止推理。
+    json SamplerFallback(const std::string &key) const
+    {
+        auto &sampler = instance_config_->sampler();
+        return (sampler.contains(key) && sampler.at(key).is_number()) ? sampler.at(key) : json();
+    }
+
     std::string RunSummarizationInference(const std::string& prompt,
                                           ContextBase::PrefillHeartbeatCallback prefill_heartbeat = nullptr)
     {
@@ -1652,35 +2453,47 @@ private:
         ModelInput sum_input;
         sum_input.text_ = prompt;
 
-        // 动态调整 max_length：根据 prompt token 数计算可用 output tokens，
-        // 确保摘要推理有足够的输出空间，避免因 output token limit 导致摘要被截断。
-        // 策略：context_size - prompt_tokens，至少保留 512 tokens 用于输出。
         {
             int context_size = instance_config_->get_context_size();
             size_t prompt_tokens = context_->TokenLength(prompt);
             int available_output = context_size - static_cast<int>(prompt_tokens);
-            // 至少保留 512 tokens 输出，最多使用整个 context_size
+
             available_output = std::max(available_output, 512);
             available_output = std::min(available_output, context_size);
-            context_->SetParamsByConfig(json{{"temp", 0.3},
-                                             {"top_k", 20},
-                                             {"top_p", 0.8}});
+
+            json params;
+            json temp = SamplerFallback("temp");
+            if (temp.is_number()) params["temp"] = temp;
+            json top_k = SamplerFallback("top-k");
+            if (top_k.is_number()) params["top_k"] = top_k;
+            json top_p = SamplerFallback("top-p");
+            if (top_p.is_number()) params["top_p"] = top_p;
+            context_->SetParamsByConfig(params);
         }
 
         std::string result;
         bool success = false;
 
+        static constexpr auto kSummarizationInferenceTimeout = std::chrono::seconds(300);
+        const auto infer_start_time = std::chrono::steady_clock::now();
+        bool timed_out = false;
+
         try
         {
             success = context_->Query(
                 sum_input,
-                [&result](std::string& token) -> bool {
-                    // [调试] 流式打印每个 token 到日志（与主推理的 genie_callback 风格一致）
+                [&result, &timed_out, infer_start_time](std::string& token) -> bool {
+
                     if (!token.empty())
                     {
                         My_Log{}.original(true) << token;
                     }
                     result += token;
+                    if (std::chrono::steady_clock::now() - infer_start_time > kSummarizationInferenceTimeout)
+                    {
+                        timed_out = true;
+                        return false;
+                    }
                     return true;
                 },
                 prefill_heartbeat
@@ -1700,44 +2513,54 @@ private:
             return "";
         }
 
-        // ── 打印性能数据（与主推理格式一致）──────────────────────────────────
         {
-            My_Log{} << "--- [Summarization] Token Summary Start ---" << std::endl;
+            LogTable table{"Token Summary [Summarization]"};
             auto profile = context_->HandleProfile();
             if (!profile.empty())
             {
                 try
                 {
-                    My_Log{} << "Time to First Token: "
-                             << std::fixed << std::setprecision(2)
-                             << profile.at("time_to_first_token").get<std::string>()
-                             << " s" << std::endl;
-                    My_Log{} << "Token Generation Time: "
-                             << std::fixed << std::setprecision(2)
-                             << profile.at("token_generation_time").get<std::string>()
-                             << " s" << std::endl;
-                    My_Log{} << "Num Prompt Tokens: "
-                             << profile.at("num_prompt_tokens")
-                             << ", Prompt Length: " << prompt.size() << " chars" << std::endl;
-                    My_Log{} << "Prompt Processing Rate: "
-                             << std::fixed << std::setprecision(2)
-                             << profile.at("prompt_processing_rate").get<std::string>()
-                             << " toks/sec" << std::endl;
-                    My_Log{} << "Num Generated Tokens: "
-                             << profile.at("num_generated_tokens")
-                             << ", Summary Length: " << result.size() << " chars" << std::endl;
-                    My_Log{} << "Token Generation Rate: "
-                             << std::fixed << std::setprecision(2)
-                             << profile.at("token_generation_rate").get<std::string>()
-                             << " toks/sec" << std::endl;
+                    const std::vector<std::string> prompt_row{
+                        "Prompt (TTFT)",
+                        LogTable::JsonText(profile.at("num_prompt_tokens")),
+                        std::to_string(prompt.size()),
+                        profile.at("time_to_first_token").get<std::string>(),
+                        profile.at("prompt_processing_rate").get<std::string>()};
+                    const std::vector<std::string> generation_row{
+                        "Generation",
+                        LogTable::JsonText(profile.at("num_generated_tokens")),
+                        std::to_string(result.size()),
+                        profile.at("token_generation_time").get<std::string>(),
+                        profile.at("token_generation_rate").get<std::string>()};
+
+                    table.SetHeader({"Phase", "Tokens", "Text Length", "Time (s)", "Rate (toks/s)"},
+                                    {LogTable::Align::kLeft, LogTable::Align::kRight, LogTable::Align::kRight,
+                                     LogTable::Align::kRight, LogTable::Align::kRight});
+                    table.AddRow(prompt_row).AddRow(generation_row);
                 }
                 catch (const std::exception& e)
                 {
                     My_Log{My_Log::Level::kWarning}
                         << "[RunSummarizationInference] PrintProfile failed: " << e.what() << std::endl;
+                    table.SetTitle("Token Summary [Summarization] - profile unavailable");
                 }
             }
-            My_Log{} << "--- [Summarization] Token Summary End ---" << std::endl;
+            else
+            {
+                table.SetTitle("Token Summary [Summarization] - no profile data");
+            }
+            My_Log{}.original() << table.Str() << std::flush;
+        }
+
+        if (timed_out)
+        {
+            My_Log{My_Log::Level::kWarning}
+                << "[RunSummarizationInference] Inference exceeded "
+                << kSummarizationInferenceTimeout.count() << "s budget ("
+                << result.size() << " chars generated so far, likely stuck mid-<think> "
+                << "self-correction loop), aborting and falling back to original content"
+                << std::endl;
+            return "";
         }
 
         if (!success)
@@ -1750,8 +2573,6 @@ private:
             return "";
         }
 
-        // [调试] 打印完整的摘要推理输出，便于诊断摘要质量
-        // 使用 kWarning 级别确保一定输出，用 std::endl 保证立即刷新到日志文件
         My_Log{My_Log::Level::kWarning}
             << "[RunSummarizationInference] Full output (" << result.size() << " chars):\n"
             << result << std::endl;
@@ -1767,19 +2588,16 @@ private:
     {
         model_input_.system_.clear();
         model_input_.text_.clear();
+        model_input_.rethink_text_.clear();
         model_input_.image_.clear();
         model_input_.audio_.clear();
-        model_input_.agent_type_ = "sub";  // 默认为子 Agent，由 Build() 中检测后覆盖
+        model_input_.agent_type_ = "sub";
         tool_call_id_to_name_.clear();
+        last_ledger_ = PromptLedger{};
     }
 
     static inline const std::string BLANK_STRING;
 
-    // 注意：C++ 按声明顺序初始化成员变量，与初始化列表顺序无关。
-    // 以下声明顺序与构造函数初始化列表顺序保持一致，消除 -Wreorder 编译器警告。
-    // 初始化顺序：chat_history_ → instance_config_ → context_ → optimizer_ → pre_filter_
-    // optimizer_ 和 pre_filter_ 依赖 instance_config_（已在前面初始化），
-    // SetContext() 在构造函数体中调用（此时 context_ 已初始化），无 UB 风险。
     ChatHistory &chat_history_;
     ModelInput model_input_;
     ModelInstanceConfig *instance_config_;
@@ -1787,15 +2605,15 @@ private:
     PromptOptimizer optimizer_;
     MessagePreFilter pre_filter_;
 
-    // 工具调用 ID 到函数名的映射（用于关联 OpenAI 格式的工具调用和响应）
+    TaskMemoBuilder task_memo_builder_;
+
     std::unordered_map<std::string, std::string> tool_call_id_to_name_;
 
-    // 保存请求数据，用于提取 Skill 描述
-    // 注意：必须使用值拷贝（而非引用），因为在 stream 路径中 Build() 在 lambda 内异步执行，
-    // 此时外部的 data 已超出作用域，若使用引用会导致悬空引用（dangling reference），
-    // 使 ExtractSkillsFromRequest 无法从 request_data_ 中解析到 <available_skills> XML，
-    // 导致本地模型路径的 Skill Catalog 丢失。
     json request_data_;
+
+    bool force_think_ = false;
+
+    PromptLedger last_ledger_;
 };
 
-#endif //PROMPT_H
+#endif

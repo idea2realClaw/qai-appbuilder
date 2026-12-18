@@ -46,10 +46,11 @@ need in-memory stubs construct them inside the test module itself
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from qai.platform.config import DataPaths, Settings
 from qai.platform.events import EventBus
@@ -57,8 +58,10 @@ from qai.platform.ids import IdGenerator, UlidGenerator
 from qai.platform.persistence import Database
 from qai.platform.persistence.secrets import SecretStore, build_secret_store
 from qai.platform.process import prepend_bundled_paths_to_process
+from qai.platform.web_automation.browsers_path import configure_browsers_path
 from qai.platform.time import Clock, SystemClock
 
+from ._aihub_di import AiHubServices, build_aihub_services
 from ._ai_coding_di import AiCodingServices, build_ai_coding_services
 from ._app_builder_di import AppBuilderServices, build_app_builder_services
 from ._app_builder_model_builder_bridge import (
@@ -113,6 +116,7 @@ from ._service_release_di import (
     build_service_release_services,
 )
 from ._user_prefs_di import UserPrefsServices, build_user_prefs_services
+from ._user_extensions_di import wire_user_extensions_into_chat
 from .system_ports import RebootSignalPort
 
 # ---------------------------------------------------------------------------
@@ -140,6 +144,10 @@ if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Callable
 
     from qai.app_builder.infrastructure import StickyWorkerHost
+    from qai.platform.package_mutation import PackageMutationLock
+    from qai.platform.qairt_switch.service import QairtSwitchService
+    from qai.platform.builder_env import BuilderEnvService
+    from ._user_extensions_di import UserExtensionManager
 
 
 @dataclass(slots=True)
@@ -176,11 +184,12 @@ class Container:
     user_prefs: UserPrefsServices = field(init=False)
     dependency_approval: DependencyApprovalServices = field(init=False)
     command_policy: CommandPolicyServices = field(init=False)
-    # Tail-appended: SSH-based remote QAI AppBuilder deployment.
+    # Tail-appended: SSH-based remote QAI Appbuilder deployment.
     # Manages SSH connections, remote install/start, and instance lifecycle.
     # AGENTS.md §3.1 permits tail-append.
     remote_deploy: RemoteDeployServices = field(init=False)
     model_runtime: ModelRuntimeServices = field(init=False)
+    aihub: AiHubServices = field(init=False)
     # Tail-appended (S9 close): ``model_builder`` context wires the
     # ModelBuilder -> AppBuilder Pack export pipeline; the
     # ``auto_export_bridge`` is the cross-context join consumed by
@@ -250,6 +259,37 @@ class Container:
     # chat tool registry via ``wire_computer_tool_into_chat`` in phase 2
     # right after ``background_process``; OFF unless ``computer.enabled``).
     computer: ComputerServices = field(init=False)
+    # Tail-appended (QAIRT SDK hot-switch): the ONE DI-owned lock shared by
+    # every writer that spawns a pip/uv child process against the shared
+    # runtime venv (the App Builder dependency checker AND the QAIRT
+    # extension installer), so their subprocesses never run concurrently
+    # against the same ``site-packages``. Constructed in ``_build_core``
+    # (Phase 1) — BEFORE ``app_builder`` is built — so
+    # ``build_app_builder_services`` can inject the SAME instance into
+    # both ``DynamicPackDepChecker`` and (via ``qairt_switch_service``,
+    # Phase 3) ``CompatibleExtensionInstaller``.
+    package_mutation_lock: "PackageMutationLock" = field(init=False)
+    # Tail-appended (QAIRT SDK hot-switch): the transactional switch
+    # service (``qai.platform.qairt_switch.service.QairtSwitchService``).
+    # ``None`` when the App Builder context has no sticky-worker lifecycle
+    # wired (stripped-down test containers) — the switch HTTP route then
+    # surfaces a clear "feature unavailable" response rather than crashing.
+    # Built in ``_wire_cross_context`` (Phase 3), after ``app_builder`` so
+    # it can read ``self.app_builder.sticky_worker_lifecycle``.
+    qairt_switch_service: "QairtSwitchService | None" = field(
+        init=False, default=None
+    )
+    # Tail-appended (model-conversion environment): the user-triggered background
+    # installer for the x64 py3.10 converter venv + QAIRT SDK
+    # (``qai.platform.builder_env.BuilderEnvService``). Deliberately NOT gated on
+    # ``qairt_env.json`` (that file is what the install creates). ``None`` only in
+    # stripped-down test containers; the routes then answer 404 ``builder_env.unavailable``.
+    builder_env_service: "BuilderEnvService | None" = field(init=False, default=None)
+    # Tail-appended (user extensions): the manager of the host that loaded
+    # ``<data>/extensions/*`` (list / reload at runtime), set by
+    # ``wire_user_extensions_into_chat`` at the end of phase 2. ``None`` when
+    # the chat registry is not the registry-backed adapter (test containers).
+    user_extensions: "UserExtensionManager | None" = field(init=False, default=None)
 
     @classmethod
     def build(cls, *, settings: Settings, repo_root: Path) -> Container:
@@ -265,6 +305,9 @@ class Container:
         # one mutation makes bare-name commands (``uvx`` / ``npx`` / …) resolve to
         # our copy first — the generic fix, not a per-spawn-site patch.
         prepend_bundled_paths_to_process(data_paths.root, repo_root=repo_root)
+        # Same idea for Playwright: setup installs Chromium into <repo_root>/envs/ms-playwright (removed with the app),
+        # and the Playwright driver started later finds it through PLAYWRIGHT_BROWSERS_PATH.
+        configure_browsers_path(repo_root)
 
         database = Database(path=data_paths.db_path())
         secret_store = build_secret_store(data_paths=data_paths, prefer="auto")
@@ -314,6 +357,14 @@ class Container:
         # interpreter falls back to ``sys.executable`` and the spawn
         # env carries no QAIRT extras (parity with PR-303 default).
         self.qairt_env_file = _resolve_qairt_env_file(data_paths, repo_root)
+        # Tail-appended (QAIRT SDK hot-switch): construct the ONE shared
+        # pip/uv mutation lock here, in Phase 1, BEFORE app_builder is built
+        # in Phase 2 — so build_app_builder_services can inject this SAME
+        # instance into DynamicPackDepChecker, and _wire_cross_context
+        # (Phase 3) can inject it into CompatibleExtensionInstaller.
+        from qai.platform.package_mutation import PackageMutationLock as _PML
+
+        self.package_mutation_lock = _PML()
         # Single reboot scheduler shared across system + security
         # adapters so concurrent reboot requests coalesce into one
         # exit task. Exit code is taken from settings (PR-040).
@@ -417,6 +468,7 @@ class Container:
         self.channels = build_channels_services(self)
         self.user_prefs = build_user_prefs_services(self)
         self.model_runtime = build_model_runtime_services(self)
+        self.aihub = build_aihub_services(self)
         # background_process platform module — wired last in phase 2 so it
         # sees the fully-built events bus (publishes update/delete envelopes)
         # and the canonical ``data_paths.root``.  Nothing in phase 2 depends
@@ -443,6 +495,17 @@ class Container:
             )
         except Exception:  # noqa: BLE001 — never block startup
             pass
+        # A sub-agent's background processes must not outlive it: late-bind the
+        # cleanup callback onto the agent handler (the manager is built after
+        # chat, so it cannot be passed to the constructor).
+        try:
+            _wire_subagent_process_cleanup(self.chat, self.background_process.manager)
+        except Exception:  # noqa: BLE001 — never block startup
+            from qai.platform.logging import get_logger as _gl
+
+            _gl(__name__).warning(
+                "chat.di.subagent_process_cleanup_wire_failed", exc_info=True
+            )
         # ``computer`` desktop-control platform module — wired right after
         # ``background_process`` (same phase-2 tail slot). The controller is
         # lazy (per conversation owner), so no worker subprocess spawns at
@@ -452,6 +515,10 @@ class Container:
         # over the chat image-upload store; owner id = ``ConversationId.value``.
         self.computer = build_computer_services(self)
         wire_computer_tool_into_chat(chat=self.chat, container=self)
+        # User extensions (stage 1): LAST tool registration of phase 2, so
+        # every built-in tool name is already taken and wins a collision
+        # (the extension tool is refused with a reason, never overwrites).
+        wire_user_extensions_into_chat(chat=self.chat, container=self)
 
     def _wire_cross_context(self) -> None:
         """Phase 3 — cross-context joins built after every namespace.
@@ -495,6 +562,158 @@ class Container:
         self.gomaster_external_optimize = build_gomaster_external_optimize_controller(
             container=self
         )
+        # QAIRT SDK hot-switch — the transactional switch service. Built
+        # LAST in this phase (after ``app_builder`` in Phase 2) so it can
+        # read the ``sticky_worker_lifecycle`` adapter app_builder wired.
+        # ``None`` when there is no existing ``qairt_env.json`` (fresh
+        # checkout, never installed QAIRT) OR the App Builder context has
+        # no sticky-worker lifecycle (stripped-down test containers) — the
+        # switch HTTP route then surfaces a clear "feature unavailable"
+        # response rather than crashing.
+        self.qairt_switch_service = _build_qairt_switch_service(self)
+        self.builder_env_service = _build_builder_env_service(self)
+
+
+def _build_builder_env_service(container: "Container") -> "BuilderEnvService | None":
+    """Build the model-conversion environment installer service.
+
+    Runs ``scripts/setup/install_builder_env.py`` (stdlib only) with the server's own
+    interpreter. No ``qairt_env.json`` precondition: the install creates it.
+    """
+    import sys
+
+    from qai.platform.builder_env import BuilderEnvService
+    from qai.platform.process import current_arch
+
+    try:
+        arch = "arm64" if current_arch() == "arm64" else "x64"
+    except Exception:  # noqa: BLE001 -- unknown arch must not break startup
+        arch = "x64"
+    # The user may have forced the arch at setup time (x64 build on an ARM64 PC).
+    host_arch_file = container.data_paths.root / "config" / "host_arch"
+    try:
+        forced = host_arch_file.read_text(encoding="utf-8").strip().lower()
+        if forced in ("x64", "arm64"):
+            arch = forced
+    except OSError:
+        pass
+    return BuilderEnvService(
+        script_path=container.repo_root / "scripts" / "setup" / "install_builder_env.py",
+        python_exe=Path(sys.executable),
+        app_root=container.repo_root,
+        arch=arch,
+        log_dir=container.data_paths.audit_dir / "builder_env",
+    )
+
+
+def _build_qairt_switch_service(
+    container: "Container",
+) -> "QairtSwitchService | None":
+    """Build the QAIRT SDK hot-switch service, or ``None`` when infeasible.
+
+    Requires an EXISTING ``qairt_env.json`` (``container.qairt_env_file``)
+    -- a fresh checkout with no QAIRT SDK ever installed has no config to
+    switch between and no discoverable install root, so the feature is
+    simply unavailable rather than half-wired. Also requires the App
+    Builder sticky-worker lifecycle adapter, which is only present when
+    ``container.app_builder`` itself wired successfully.
+    """
+    if container.qairt_env_file is None:
+        return None
+    sticky_worker = getattr(container.app_builder, "sticky_worker_lifecycle", None)
+    if sticky_worker is None:
+        return None
+
+    import asyncio
+    import os
+    import sys
+
+    from qai.platform.process import current_arch, terminate_process_tree
+    from qai.platform.qairt_switch.config_repository import QairtConfigRepository
+    from qai.platform.qairt_switch.installer import CompatibleExtensionInstaller
+    from qai.platform.qairt_switch.service import (
+        QairtSwitchService,
+        RuntimeProbeVerificationError,
+    )
+    from qai.platform.qairt_versions import resolve_qairt_installation
+    install_root, _active_version = resolve_qairt_installation(
+        container.qairt_env_file,
+        fallback_root=Path("C:/Qualcomm/AIStack/QAIRT"),
+    )
+
+    config_repository = QairtConfigRepository(
+        existing_config_path=container.qairt_env_file,
+        canonical_config_path=container.data_paths.root / "config" / "qairt_env.json",
+        factory_defaults_path=container.qairt_env_file,
+    )
+
+    installer = CompatibleExtensionInstaller(
+        python_exe=Path(sys.executable),
+        uv_exe=None,
+        downloads_dir=container.data_paths.root / "downloads",
+        package_mutation_lock=container.package_mutation_lock,
+        vendor_wheel_dir=container.repo_root / "vendor" / "whl",
+    )
+
+    async def _runtime_probe(*, expected_root: Path) -> None:
+        from qai.app_builder.infrastructure.app_manifest import (
+            select_runner_interpreter,
+        )
+
+        interpreter = select_runner_interpreter(
+            qairt_env_file=container.qairt_env_file,
+            repo_root=container.repo_root,
+        )
+        python_exe = interpreter.resolve()
+        env = dict(os.environ)
+        extra_env_fn = getattr(interpreter, "extra_env", None)
+        if callable(extra_env_fn):
+            for k, v in extra_env_fn().items():
+                env[str(k)] = str(v)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                str(python_exe),
+                "-c",
+                "import os,sys; sys.stdout.write(os.environ.get('QAIRT_ROOT',''))",
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            raise RuntimeProbeVerificationError(
+                "post-activation runtime probe could not start"
+            ) from exc
+        try:
+            stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+        except asyncio.CancelledError:
+            await asyncio.shield(terminate_process_tree(proc))
+            raise
+        except TimeoutError as exc:
+            await asyncio.shield(terminate_process_tree(proc))
+            raise RuntimeProbeVerificationError(
+                "post-activation runtime probe timed out"
+            ) from exc
+        except OSError as exc:
+            await asyncio.shield(terminate_process_tree(proc))
+            raise RuntimeProbeVerificationError(
+                "post-activation runtime probe communication failed"
+            ) from exc
+        observed = stdout_bytes.decode("utf-8", errors="replace").strip()
+        if not observed or Path(observed).resolve() != expected_root.resolve():
+            raise RuntimeProbeVerificationError(
+                f"post-activation runtime probe observed QAIRT_ROOT={observed!r}, "
+                f"expected {expected_root}"
+            )
+
+    return QairtSwitchService(
+        config_repository=config_repository,
+        installer=installer,
+        sticky_worker=sticky_worker,
+        runtime_probe=_runtime_probe,
+        install_root=install_root,
+        architecture=current_arch(),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -720,8 +939,16 @@ class _StreamingToolInvocationBridge:
         except Exception:  # noqa: BLE001 — never break tool dispatch
             return None
 
-    def _store_consolidated(self, consolidated: str) -> str:
+    def _store_consolidated(
+        self, consolidated: str, *, stdout: str = "", stderr: str = ""
+    ) -> str:
         """Persist an oversized streaming-exec result + return a preview.
+
+        ``stdout`` / ``stderr`` (the two streams ``consolidated`` was composed
+        from) let the preview cut each on its own: previewed as one string, a long
+        stderr (compiler / converter warnings) pushes the END of stdout - the
+        command's result - into the omitted middle. The persisted file is always the
+        full ``consolidated`` text.
 
         V1 parity: route the streaming exec's FINAL consolidated output
         through the injected ``ToolResultStorePort`` (the SAME store the
@@ -734,10 +961,25 @@ class _StreamingToolInvocationBridge:
         store = self._tool_result_store
         if store is None or not isinstance(consolidated, str) or not consolidated:
             return consolidated
+        extra: dict[str, object] = {}
+        sections = _exec_preview_sections(consolidated, stdout, stderr)
+        if sections is not None:
+            extra = {
+                "preview_sections": sections[0],
+                "preview_fixed_tail": sections[1],
+            }
         try:
             preview = store.store(
-                consolidated, tool_name="exec", context_hint="stdout"
+                consolidated, tool_name="exec", context_hint="stdout", **extra
             )
+        except TypeError:
+            # a store that predates ``preview_sections``: the one-string preview
+            try:
+                preview = store.store(
+                    consolidated, tool_name="exec", context_hint="stdout"
+                )
+            except Exception:  # noqa: BLE001 — never break a tool result on store I/O
+                return consolidated
         except Exception:  # noqa: BLE001 — never break a tool result on store I/O
             return consolidated
         text = getattr(preview, "preview", None)
@@ -876,9 +1118,23 @@ class _StreamingToolInvocationBridge:
         # spawn proceeds.
         from qai.ai_coding.infrastructure.tools.errors import ToolGuardDenied
 
+        # The service-log record of this call (start / heartbeat / end): a chat exec does not pass
+        # the wrapper that logs read / write / glob, so without this a 23-minute command left no
+        # line at all. Created AFTER the guard decision is possible but BEFORE it runs, so a
+        # refused command is logged too (outcome=denied).
+        from qai.platform.logging.exec_log import ExecCallLog
+
+        call_log = ExecCallLog(
+            command=command,
+            cwd=cwd,
+            timeout=timeout,
+            shell=str(args.get("shell") or "auto"),
+            agent_id=str(getattr(request, "agent_id", "") or ""),
+        )
         try:
             await self._enforce_exec_guard(command=command, cwd=cwd)
         except ToolGuardDenied as exc:
+            call_log.end(exit_code=None, denied=True)
             # Route through the universal FileGuard hint injector as
             # ``confirmed_fileguard`` (2026-07-23): we caught the exception
             # from ``_enforce_exec_guard`` (FileGuard bridge), so the denial
@@ -905,9 +1161,13 @@ class _StreamingToolInvocationBridge:
         # ``finally`` once the stream has fully drained. ``(None, [])`` for
         # single-line / powershell / sh → normal ``_select_shell``.
         resolved_shell = _resolve_shell(command, shell)
-        rewritten_argv, _tmp_paths = rewrite_multiline_to_argv(
-            command, resolved_shell
-        )
+        try:
+            rewritten_argv, _tmp_paths = rewrite_multiline_to_argv(
+                command, resolved_shell
+            )
+        except BaseException as exc:
+            call_log.end(exit_code=None, error=exc)
+            raise
         if rewritten_argv is not None:
             argv = rewritten_argv
         else:
@@ -935,6 +1195,7 @@ class _StreamingToolInvocationBridge:
                 argv=argv, command=command, cwd=cwd, timeout=timeout,
                 spawn_started_at=spawn_started_at,
                 resolved_shell=resolved_shell,
+                call_log=call_log,
             )
         else:
             branch = self._exec_stream_bare(
@@ -950,11 +1211,26 @@ class _StreamingToolInvocationBridge:
                     getattr(getattr(request, "tab_id", None), "value", "")
                     or ""
                 ),
+                # Which agent issued this exec ("main" or a sub-agent id): a
+                # command handed to the background manager is owned by it.
+                agent_id=str(getattr(request, "agent_id", "") or "main"),
+                call_log=call_log,
             )
         try:
             async for chunk in branch:
                 yield chunk
+        except (GeneratorExit, asyncio.CancelledError):
+            # the user pressed Stop or the turn was torn down: the consumer went away
+            call_log.end(exit_code=None, aborted=True)
+            raise
+        except BaseException as exc:
+            call_log.end(exit_code=None, error=exc)
+            raise
         finally:
+            # Safety net only: the branches record their own end (with the exit code). This
+            # catches a path that returned without one, so no call is ever left open.
+            if not call_log.ended:
+                call_log.end(exit_code=None, error="finished without a recorded result")
             cleanup_temp_scripts(_tmp_paths)
 
     async def _exec_stream_bare(
@@ -970,8 +1246,14 @@ class _StreamingToolInvocationBridge:
         # the per-turn soft-steer context from the tab-keyed registry.
         # Empty string / absent → auto-background stays off (safe default).
         tab_id_value: str = "",
+        agent_id: str = "main",
+        call_log: Any = None,
     ):
         """Legacy streaming exec via ``stream_exec`` (no injected runner).
+
+        ``agent_id`` is the agent that issued this exec; it becomes the
+        ``owner_agent_id`` of the process if the command is handed to the
+        background-process manager.
 
         Runs the command un-isolated through the OS shell.  Seeded with the
         V1 ``exec`` env (PortableGit PATH + venv ``Scripts`` +
@@ -996,6 +1278,7 @@ class _StreamingToolInvocationBridge:
         )
         from qai.ai_coding.infrastructure.tools.handlers.exec_diagnostics import (
             format_exit_diagnostics,
+            is_benign_nonzero_exit,
         )
         from qai.chat.application.ports import (
             ToolStreamChunk,
@@ -1100,6 +1383,15 @@ class _StreamingToolInvocationBridge:
         _adopted_bgp_id: str | None = None
         _race_outcome = ""
         _aborted_by_user = False
+        # How the process ended, for the service log (``call_log.end`` below).
+        _final_exit_code: int | None = None
+        _final_benign = False
+        _final_timed_out = False
+        _final_error: BaseException | None = None
+        # The two streams of a normal exit; empty on abort / hand-off / error, where
+        # ``consolidated`` is a notice and is previewed as one string.
+        stdout_str = ""
+        stderr_str = ""
         # Resolved by the drain loop below so the race's completion arm can
         # win; the race runs on a peer task because the drain itself yields
         # chunks to OUR consumer and therefore cannot be wrapped in a task.
@@ -1170,16 +1462,25 @@ class _StreamingToolInvocationBridge:
             async for frame in frames:
                 if frame.kind is ExecStreamFrameKind.STDOUT:
                     if frame.data:
+                        if call_log is not None:
+                            call_log.output(stdout=len(frame.data))
                         yield ToolStreamChunk(
                             kind=ToolStreamChunkKind.STDOUT, text=frame.data
                         )
                 elif frame.kind is ExecStreamFrameKind.STDERR:
                     if frame.data:
+                        if call_log is not None:
+                            call_log.output(
+                                stderr=len(frame.data),
+                                stderr_text=frame.data if isinstance(frame.data, str) else "",
+                            )
                         yield ToolStreamChunk(
                             kind=ToolStreamChunkKind.STDERR, text=frame.data
                         )
                 elif frame.kind is ExecStreamFrameKind.STARTED:
                     child_pid = frame.meta.get("pid") or None
+                    if call_log is not None:
+                        call_log.started(child_pid)
                 elif frame.kind is ExecStreamFrameKind.ADOPTED:
                     # M5: adopt the still-running child into the bg-process
                     # manager.  The generator has already released our
@@ -1218,6 +1519,7 @@ class _StreamingToolInvocationBridge:
                                 command=command,
                                 cwd=cwd or "",
                                 description=None,
+                                owner_agent_id=agent_id,
                             )
                             _adopted = True
                             _adopted_bgp_id = _info.id
@@ -1279,11 +1581,23 @@ class _StreamingToolInvocationBridge:
                     f" keeps running. Its result will be delivered to you"
                     f" automatically when it finishes — you do NOT need to"
                     f" poll for it. Handle the new message; do not report this"
-                    f" command as finished or failed, and do not re-run it."
+                    f" command as finished or failed, and do not re-run it. If"
+                    f" you are a sub-agent and your answer depends on this job's"
+                    f" result, wait for it with background_process wait before"
+                    f" you finish: a job still running when you finish is"
+                    f" stopped."
                 )
                 ok = True
             else:
-                ok = (result.exit_code == 0) and not result.timed_out
+                # A normal non-zero result (grep: no matches) is not a failure.
+                _final_benign = bool(
+                    is_benign_nonzero_exit(command, result.exit_code)
+                ) and not result.timed_out
+                ok = (
+                    result.exit_code == 0 or _final_benign
+                ) and not result.timed_out
+                _final_exit_code = result.exit_code
+                _final_timed_out = bool(result.timed_out)
                 # 2026-07-20 architectural fix: strip CLIXML from stderr ONLY.
                 stdout_str = result.stdout
                 stderr_str = result.stderr
@@ -1326,6 +1640,7 @@ class _StreamingToolInvocationBridge:
         except Exception as exc:  # noqa: BLE001 — surface as failed DONE
             consolidated = f"[tool_error] {exc}"
             ok = False
+            _final_error = exc
         finally:
             # Reap the race task on EVERY exit path (natural end, adopted,
             # abort, error).  Resolving ``_drain_done`` first lets a race
@@ -1344,9 +1659,20 @@ class _StreamingToolInvocationBridge:
                 with _ctxlib.suppress(asyncio.CancelledError, Exception):
                     await _race_task
 
+        if call_log is not None:
+            call_log.end(
+                exit_code=None if _adopted or _aborted_by_user else _final_exit_code,
+                benign=_final_benign,
+                timed_out=_final_timed_out,
+                backgrounded=_adopted,
+                aborted=_aborted_by_user,
+                error=_final_error,
+            )
         yield ToolStreamChunk(
             kind=ToolStreamChunkKind.DONE,
-            result=self._store_consolidated(consolidated),
+            result=self._store_consolidated(
+                consolidated, stdout=stdout_str, stderr=stderr_str
+            ),
             ok=ok,
             # Structured "handed off, still running" marker.  ``ok=True`` alone
             # reads as success, so without these the UI renders a command that
@@ -1369,6 +1695,7 @@ class _StreamingToolInvocationBridge:
         timeout: float,
         spawn_started_at: datetime,
         resolved_shell: str,
+        call_log: Any = None,
     ):
         """Streaming exec routed through an injected ``ProcessRunnerPort``.
 
@@ -1404,6 +1731,7 @@ class _StreamingToolInvocationBridge:
         )
         from qai.ai_coding.infrastructure.tools.handlers.exec_diagnostics import (
             format_exit_diagnostics,
+            is_benign_nonzero_exit,
         )
         from qai.chat.application.ports import (
             ToolStreamChunk,
@@ -1448,6 +1776,8 @@ class _StreamingToolInvocationBridge:
                     text = frame.data.decode("utf-8", errors="replace")
                     if text:
                         stdout_collected.append(text)
+                        if call_log is not None:
+                            call_log.output(stdout=len(frame.data))
                         yield ToolStreamChunk(
                             kind=ToolStreamChunkKind.STDOUT, text=text
                         )
@@ -1455,6 +1785,8 @@ class _StreamingToolInvocationBridge:
                     text = frame.data.decode("utf-8", errors="replace")
                     if text:
                         stderr_collected.append(text)
+                        if call_log is not None:
+                            call_log.output(stderr=len(frame.data), stderr_text=text)
                         yield ToolStreamChunk(
                             kind=ToolStreamChunkKind.STDERR, text=text
                         )
@@ -1463,11 +1795,15 @@ class _StreamingToolInvocationBridge:
                     timed_out = frame.status.timed_out
                 elif isinstance(frame, ProcessStartedFrame):
                     child_pid = frame.pid
+                    if call_log is not None:
+                        call_log.started(child_pid)
                 # STARTED carries no user text.
         except Exception as exc:  # noqa: BLE001 — fail-closed, never bare-run
             # Mid-stream runner error.  Fail-closed semantics: refuse to
             # silently degrade to a bare un-routed run; surface the error
             # to the model instead.
+            if call_log is not None:
+                call_log.end(exit_code=None, error=exc)
             yield ToolStreamChunk(
                 kind=ToolStreamChunkKind.DONE,
                 result=f"[tool_error] routed exec failed: {exc}",
@@ -1476,7 +1812,8 @@ class _StreamingToolInvocationBridge:
             return
 
         _code = exit_code if exit_code is not None else -1
-        ok = (_code == 0) and not timed_out
+        _benign = bool(is_benign_nonzero_exit(command, _code)) and not timed_out
+        ok = (_code == 0 or _benign) and not timed_out
         stdout_str = "".join(stdout_collected)
         stderr_str = "".join(stderr_collected)
         # Strip PowerShell CLIXML from stderr ONLY (see the docstring +
@@ -1523,9 +1860,13 @@ class _StreamingToolInvocationBridge:
         if _exec_error_channel_has_denial(stderr=stderr_str, exit_code=exit_code):
             consolidated = _maybe_append_fileguard_hint(consolidated)
 
+        if call_log is not None:
+            call_log.end(exit_code=_code, timed_out=timed_out, benign=_benign)
         yield ToolStreamChunk(
             kind=ToolStreamChunkKind.DONE,
-            result=self._store_consolidated(consolidated),
+            result=self._store_consolidated(
+                consolidated, stdout=stdout_str, stderr=stderr_str
+            ),
             ok=ok,
         )
 
@@ -1564,6 +1905,31 @@ def _exec_error_channel_has_denial(*, stderr: str, exit_code: int | None) -> boo
     )
 
     return text_has_access_denied_signal(stderr)
+
+
+def _exec_preview_sections(
+    consolidated: str, stdout: str, stderr: str
+) -> tuple[list[str], str] | None:
+    """Split ``consolidated`` back into ``([stdout, [stderr] block], fixed tail)``.
+
+    ``consolidated`` is ``_compose_streaming_exec_output`` plus whatever was
+    appended after it (exit code, diagnostics, hints). The two sections are
+    rebuilt exactly as the composer builds them; everything after them is the
+    tail that is kept first. ``None`` when ``consolidated`` does not start with
+    them (the composer changed, or a path set it to something else, like an
+    abort notice): the caller then previews it as one string, as before.
+    """
+    sections: list[str] = []
+    if stdout:
+        sections.append(stdout.rstrip())
+    if stderr:
+        sections.append(f"[stderr]\n{stderr.rstrip()}")
+    if not sections:
+        return None
+    head = "\n".join(sections)
+    if not consolidated.startswith(head):
+        return None
+    return sections, consolidated[len(head) :]
 
 
 def _compose_streaming_exec_output(
@@ -1619,6 +1985,38 @@ def _compose_streaming_exec_output(
         if diag:
             parts.append(diag.lstrip("\n"))
     return "\n".join(parts)
+
+
+def _wire_subagent_process_cleanup(chat: ChatServices, manager: Any) -> None:
+    """Give the agent handler a way to stop what a sub-agent left running.
+
+    The background-process manager is built AFTER chat (see
+    ``Container._build_contexts``), so the handler cannot take it as a
+    constructor argument; this late-binds a closure instead. The chat layer
+    only ever sees ``async (conversation_id, subagent_id) -> list[str]`` — it
+    never imports ``qai.platform.background_process``.
+    """
+    from qai.platform.logging import get_logger
+
+    uc = getattr(chat, "stream_chat_use_case", None)
+    handler = getattr(uc, "_agent_event_stream", None)
+    if handler is None or not hasattr(handler, "_stop_owned_processes"):
+        # Without this a sub-agent's processes silently outlive it and a rename of
+        # the private attribute would disable the feature with no trace at all.
+        get_logger(__name__).warning(
+            "chat.di.subagent_process_cleanup_not_wired",
+            has_use_case=uc is not None,
+            has_handler=handler is not None,
+        )
+        return
+
+    async def _stop_owned(conversation_id: str, subagent_id: str) -> list[str]:
+        stopped = await manager.stop_owner(conversation_id, subagent_id)
+        return [
+            f"{info.id} ({info.description or info.command})" for info in stopped
+        ]
+
+    handler._stop_owned_processes = _stop_owned
 
 
 def _wire_streaming_exec_into_chat(

@@ -62,7 +62,7 @@ adb shell getprop ro.hardware
 
 ### Option C — Local Windows on Snapdragon (WoS Target)
 
-For Windows on Snapdragon devices, use `aipc_qairt_devinfo.ps1` to automatically detect the local QAIRT SoC ID and DSP/HTP architecture.
+For Windows on Snapdragon devices, use `qai_qairt_devinfo.ps1` to automatically detect the local QAIRT SoC ID and DSP/HTP architecture.
 
 **1. Initialize the QAIRT environment first:**
 ```powershell
@@ -76,15 +76,15 @@ For Windows on Snapdragon devices, use `aipc_qairt_devinfo.ps1` to automatically
 **2. Run the detection script from the skill scripts directory:**
 * Human-readable output:
   ```powershell
-  & "<path_to_skills>/aipc-toolkit/scripts/aipc_qairt_devinfo.ps1"
+  & "<path_to_skills>/aipc-toolkit/scripts/qai_qairt_devinfo.ps1"
   ```
 * JSON output for automation:
   ```powershell
-  & "<path_to_skills>/aipc-toolkit/scripts/aipc_qairt_devinfo.ps1" -Json
+  & "<path_to_skills>/aipc-toolkit/scripts/qai_qairt_devinfo.ps1" -Json
   ```
 * Override SDK root if needed:
   ```powershell
-  & "<path_to_skills>/aipc-toolkit/scripts/aipc_qairt_devinfo.ps1" -SdkRoot "C:\Qualcomm\AIStack\QAIRT\<version>"
+  & "<path_to_skills>/aipc-toolkit/scripts/qai_qairt_devinfo.ps1" -SdkRoot "C:\Qualcomm\AIStack\QAIRT\<version>"
   ```
 
 **Key Output Fields:**
@@ -95,6 +95,25 @@ For Windows on Snapdragon devices, use `aipc_qairt_devinfo.ps1` to automatically
 - `DriverFamily`: Windows Qualcomm NPU/FastRPC driver family (e.g., `SC8380XP`)
 - `SocConfidence`: Confidence of the inferred `SocModel` / `SocId` match
 
+**Fallback when `qai_qairt_devinfo.ps1` is unavailable** (the normal case in this repo) —
+obtain the same two values with in-SDK / in-repo means only:
+
+1. `dsp_arch` — run the SDK's own validator and parse the core-version line:
+   ```powershell
+   qnn-platform-validator --backend dsp --coreVersion --libVersion
+   # -> "Core Version of the backend DSP: V73"  =>  dsp_arch = v73
+   ```
+2. `soc_id` — look the SoC up in the in-repo table `scripts/_soc_targets.py`
+   (single source of truth) or in `references/on_device_context_binary.md`
+   § *Explicit target selection*. Cross-check against
+   `<QAIRT_SDK_ROOT>\include\QNN\QnnTypes.h` (`Qnn_SocModel_t`) and the SDK docs table
+   `<QAIRT_SDK_ROOT>/docs/QAIRT-Docs/QNN/general/overview.html`.
+3. If the SoC is not in any table, follow the no-WMI evidence-scoring probe in
+   `references/win_qairt_setup.md` § *Fallback: registry + DriverStore + `QnnTypes.h` enum
+   probe (no WMI)*.
+4. Last resort: skip explicit `soc_id` entirely and use architecture-based device config
+   (`htp_arch`), then validate on the target device (see *General soc_id source guidance*
+   below).
 
 ### Map to QAIRT soc_id / dsp_arch
 
@@ -121,21 +140,20 @@ Look up in QAIRT docs:
 - If explicit `soc_id` config repeatedly fails (parse/compose/runtime), switch to architecture-based device config (for example `htp_arch`) and validate on target.
 - If explicit `soc_id` settings repeatedly fail (parse/compose/runtime), try removing `soc_id` and using architecture-based device config (for example `htp_arch`) with target-side validation.
 
-General VTCM guidance:
-- Use `vtcm_mb=0` as the default starting setting.
-- `vtcm_mb=0` may still fail on some targets; treat it as a starting point, not a guaranteed-working value.
-- 💡 **Hint — large models (weights > 500 MB)**: VTCM pressure is higher for large models. Even if `vtcm_mb=0` generates and loads successfully, higher values may improve HTP performance by reducing DDR spills. Running the full sweep (`vtcm_mb=0,1,2,3,4,8`) and picking the maximum passing value is especially worthwhile for large models.
-- **Host generation always succeeds for all `vtcm_mb` values** — the host cannot
-  detect whether a given VTCM size is supported by the target SoC at generation
-  time. The failure only surfaces at **runtime on the target device**.
-- If context load fails, sweep a small range and **validate each on the target device**:
-  - `vtcm_mb=0,1,2,3,4,8`
-- If your preferred `vtcm_mb` value fails, choose the **maximum passing `vtcm_mb`** from the sweep results and record both:
-  - preferred value (failed) and error signature
-  - selected fallback value (max passing) used for final deployment
-- **Do NOT stop at the first passing value** — a lower value passing does not mean
-  higher values also fail. Always complete the full sweep and pick the maximum
-  passing value (higher VTCM = more on-chip memory = better HTP performance).
+General VTCM guidance (deployment: find **one** workable value; performance
+sweeps are in [`optimization.md`](optimization.md)):
+- `vtcm_mb=0` = SoC maximum (needs a valid `soc_id`).
+  The maximum depends on the SoC (2–16 MB). Detect it; do not ask the user.
+  Use the SDK SoC table
+  (`qti.aisw.converters.common.backend_info.PyBackendInfo('HTP', '<SOC_NAME>').get_soc_info_subset().vtcmSizeinMB`)
+  or `vtcmSize` from `qnn-context-binary-utility` on a `vtcm_mb=0` binary.
+- Start with `vtcm_mb=0`; validate on the target (load + one inference +
+  accuracy). If it passes, deploy it.
+- Error handling: `0` or a fixed value can still fail at **runtime on the
+  target** (host generation does not check it). Only on a VTCM runtime error,
+  step down: SoC maximum as a number, then half (e.g. `16 -> 8 -> 4 -> 2`);
+  stop at the first passing value. Record tried values, errors, and the
+  selected value.
 - Common runtime indicators of a bad VTCM setting:
   - `Request feature vtcm size with value <N> unsupported`
   - `Failed to register context to device and backend`
@@ -143,11 +161,17 @@ General VTCM guidance:
 - soc_id setting may be optional. test remove it.
 - search web to get possible solution.
 
+### Compilation-time workspace overflow (Windows and Linux)
+
+Distinguish a target runtime VTCM configuration failure from a context-generator error that reports one operator workspace larger than the target hardware TCM maximum. A VTCM sweep cannot increase that physical maximum; use at most one alternate configuration attempt as a diagnostic, then inspect the failing operator's activation shape. For a convolution or windowed operator, consider an equivalent split along its dominant spatial or time dimension with the required overlap/halo, preserve boundary semantics, and validate ONNX checker, baseline parity, converter dry-run, and target inference. When the same workspace signature recurs across nodes, identify and repair the complete matching set before rebuilding context.
 
 
-### Recommended: use aipc_qairt_devinfo.ps1 (Windows) or hardware identity lookup (Linux)
 
-On **Windows on Snapdragon**, `scripts/aipc_qairt_devinfo.ps1` automates detection:
+
+
+### Recommended: use qai_qairt_devinfo.ps1 (Windows) or hardware identity lookup (Linux)
+
+On **Windows on Snapdragon**, `scripts/qai_qairt_devinfo.ps1` automates detection:
 - Reads CPU/WMI, scans driver INF files, matches against QAIRT QnnTypes.h
 - Returns soc_id (numeric), dsp_arch (string), driver family, and confidence score
 
@@ -191,11 +215,16 @@ Context binary generation requires two config files that specify the target SoC.
 | `soc_id` | ✅ | Target SoC ID from QAIRT table — must be confirmed |
 | `dsp_arch` | ✅ | Target DSP architecture from QAIRT table — must be confirmed |
 | `O` | optional | Optimization level: `1`=fast compile, `3`=best runtime perf |
-| `vtcm_mb` | optional | VTCM budget in MB; `8` is a good default |
+| `vtcm_mb` | optional | VTCM budget in MB; `0` = SoC maximum (recommended). See General VTCM guidance |
 | `perf_profile` | optional | `burst` for latency-focused inference |
 | `rpc_control_latency` | optional | RPC dispatch latency hint in microseconds |
 
-> **Note**: `graph_names` must match the compiled QNN graph name. For AIMET outputs, this is often the library stem (e.g., `{MODEL_NAME}_ptq_q`), not the original ONNX model name.
+> **Note**: `graph_names` must match the compiled QNN graph name, not blindly the
+> library filename. On Linux, `qnn-model-lib-generator` commonly emits
+> `lib<GRAPH_NAME>.so`, so the leading `lib` is not part of the graph name
+> (for example, `libar128_cl256_1_of_1.so` contains graph
+> `ar128_cl256_1_of_1`). For other artifacts, inspect the generated C++/DLC
+> metadata and use the exact embedded name.
 
 ### 2b. Backend extension wrapper JSON
 
@@ -286,7 +315,7 @@ $json | ConvertTo-Json -Compress | Set-Content C:\tmp\soc52_v73.json
 scp /abs/output/dir/<OUTPUT_BASENAME>.bin <user>@<host>:<workdir>/
 
 # Run inference on remote — confirm generated .bin is selected
-ssh <user>@<host> "cd <workdir> && source <qairt_setup> && python3 aipc infer_yolov8n.py --onnx yolov8n.onnx ..."
+ssh <user>@<host> "cd <workdir> && source <qairt_setup> && python3 qai infer_yolov8n.py --onnx yolov8n.onnx ..."
 ```
 
 **Validation checklist:**
@@ -302,9 +331,9 @@ ssh <user>@<host> "cd <workdir> && source <qairt_setup> && python3 aipc infer_yo
 Replace `<GRAPH_NAME>` with the graph name used by your converted QNN artifact/context source.
 Add `soc_id` and `dsp_arch` from Step 1 into the `devices` block.
 
-**Baseline — O=1, vtcm=2:**
+**Baseline candidate — O=1, vtcm=0:**
 ```json
-{"graphs":[{"graph_names":["<GRAPH_NAME>"],"vtcm_mb":2,"O":1}],"devices":[{"soc_id":<SOC_ID>,"dsp_arch":"<DSP_ARCH>","cores":[{"perf_profile":"burst","rpc_control_latency":50}]}]}
+{"graphs":[{"graph_names":["<GRAPH_NAME>"],"vtcm_mb":0,"O":1}],"devices":[{"soc_id":<SOC_ID>,"dsp_arch":"<DSP_ARCH>","cores":[{"perf_profile":"burst","rpc_control_latency":50}]}]}
 ```
 
 **Performance — O=3, vtcm=8:**
@@ -326,6 +355,9 @@ Add `soc_id` and `dsp_arch` from Step 1 into the `devices` block.
 
 ## See Also
 
-- `scripts/aipc_qairt_devinfo.ps1` — automated soc_id/dsp_arch discovery on Windows on Snapdragon
-- `scripts/aipc_dev_gen_contextbin.py` — wrapper script (no `--config_file` support)
-- `scripts/aipc_dev_gen_contextbin_x86.py` — x86-host-aware wrapper (no `--config_file` support)
+- `scripts/_soc_targets.py` — in-repo soc_model/dsp_arch table (single source of truth)
+- `scripts/qai_qairt_devinfo.ps1` — automated soc_id/dsp_arch discovery on Windows on Snapdragon
+- `references/win_qairt_setup.md` § *Platform SoC Identification* — no-WMI soc_id/dsp_arch probe
+
+- `scripts/qai_dev_gen_contextbin.py` — wrapper script (no `--config_file` support)
+- `scripts/qai_dev_gen_contextbin_x86.py` — x86-host-aware wrapper (no `--config_file` support)

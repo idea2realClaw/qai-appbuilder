@@ -93,6 +93,7 @@ from qai.model_catalog.application.use_cases import (
     ListProviderConfigsUseCase,
     PermissionSnapshotStore,
     ProbeCloudModelPermissionsUseCase,
+    ProbeProviderEndpointUseCase,
     ProbeProviderUseCase,
     RefreshReleaseManifestUseCase,
     RegisterModelEntryUseCase,
@@ -100,6 +101,7 @@ from qai.model_catalog.application.use_cases import (
     RemoveVersionUseCase,
     StartDownloadUseCase,
     StreamDownloadProgressUseCase,
+    SyncQaiServiceModelsUseCase,
     UpdateProviderConfigUseCase,
     VerifyChecksumUseCase,
 )
@@ -178,6 +180,8 @@ class ModelCatalogServices:
     # provider connectivity probe (additive tail field — config wizard /
     # ``qai config provider test``; HTTP+CLI shareable)
     probe_provider_use_case: ProbeProviderUseCase
+    # Probe an UNSAVED base_url + key (add-model form; nothing persisted).
+    probe_provider_endpoint_use_case: ProbeProviderEndpointUseCase
     # Cloud-model permission snapshot (additive tail fields — scanned once
     # from lifespan; the chat dropdown reads the snapshot to hide models
     # the user's API key has no access to. Store is an in-memory dict;
@@ -185,6 +189,11 @@ class ModelCatalogServices:
     # not yet run / has failed keeps every model visible.
     permission_snapshot_store: PermissionSnapshotStore
     probe_cloud_model_permissions_use_case: ProbeCloudModelPermissionsUseCase
+    # Live qai-service model-roster sync (additive tail field — fired once
+    # from lifespan at boot; probes qai-service's real GET /v1/models and
+    # folds any real models it finds into the stored provider config
+    # alongside the route-1 pseudo-model, which always stays first/default).
+    sync_qai_service_models_use_case: SyncQaiServiceModelsUseCase
     # QGenie dual-bucket quota reader (additive tail field). Separate from the
     # qai-service token pool: that balance arrives on the stream, this one must
     # be pulled from QGenie's own REST endpoints.
@@ -314,15 +323,17 @@ def build_model_catalog_services(
         secret_store=getattr(container, "secret_store", None),
     )
     list_cloud_models = ListCloudModelsUseCase(registry=provider_registry)
-    probe_provider = ProbeProviderUseCase(
-        registry=provider_registry,
+    _http_probe = HttpProviderProbe(
         # 缺口 fix — route the (previously hardcoded verify=False) connectivity
         # probe through the live global Settings.ssl_verify toggle.
-        probe=HttpProviderProbe(
-            ssl_verify_provider=build_ssl_verify_provider(container)
-        ),
+        ssl_verify_provider=build_ssl_verify_provider(container)
+    )
+    probe_provider = ProbeProviderUseCase(
+        registry=provider_registry,
+        probe=_http_probe,
         secret_store=getattr(container, "secret_store", None),
     )
+    probe_provider_endpoint = ProbeProviderEndpointUseCase(probe=_http_probe)
 
     # ── Cloud-model permission snapshot ──────────────────────────────
     # Shared in-memory store (process-lifetime). Reused across the scan use
@@ -339,6 +350,29 @@ def build_model_catalog_services(
         ),
         store=permission_store,
         secret_store=getattr(container, "secret_store", None),
+    )
+
+    # ── Live qai-service model-roster sync ────────────────────────────
+    # qai-service authenticates via the signed-in user's broker JWT, not a
+    # SecretStore api_key (see apps/api/_model_resolver_bridge.py's
+    # _resolve_service_jwt) — ProbeCloudModelPermissionsUseCase above skips
+    # it for exactly that reason, so this gets its own tiny JWT-aware use
+    # case rather than growing a JWT branch into the generic one.
+    def _get_qai_service_jwt() -> str | None:
+        try:
+            from interfaces.http.auth.qai_service_token import (  # noqa: PLC0415
+                get_service_jwt,
+            )
+        except ImportError:  # pragma: no cover — HTTP auth surface not mounted
+            return None
+        return get_service_jwt()
+
+    sync_qai_service_models = SyncQaiServiceModelsUseCase(
+        registry=provider_registry,
+        probe=HttpProviderProbe(
+            ssl_verify_provider=build_ssl_verify_provider(container)
+        ),
+        get_jwt=_get_qai_service_jwt,
     )
 
     # ── QGenie dual-bucket quota ─────────────────────────────────────
@@ -380,8 +414,10 @@ def build_model_catalog_services(
         update_provider_config_use_case=update_provider,
         list_cloud_models_use_case=list_cloud_models,
         probe_provider_use_case=probe_provider,
+        probe_provider_endpoint_use_case=probe_provider_endpoint,
         permission_snapshot_store=permission_store,
         probe_cloud_model_permissions_use_case=probe_permissions,
+        sync_qai_service_models_use_case=sync_qai_service_models,
         get_qgenie_quota_use_case=get_qgenie_quota,
     )
 

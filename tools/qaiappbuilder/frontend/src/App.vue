@@ -37,9 +37,11 @@ import { useKeymap, type KeymapBinding } from "@/composables/keymap";
 import { isDesktopShell } from "@/utils/platform";
 import { useReboot } from "@/composables/useReboot";
 import { usePermissionDialog } from "@/composables/security/usePermissionDialog";
+import { usePermissionAlert } from "@/composables/security/usePermissionAlert";
 import { connectGlobalEvents } from "@/api/globalEvents";
 import { resumeConversationIfRunning } from "@/composables/chat/useActiveChatRunAttach";
 import { apiBaseUrl } from "@/api/base";
+import { useExtensionModes } from "@/composables/useExtensionModes";
 import { setAuthRequiredHandler, releaseAuthGate } from "@/api/http";
 import { silentLogin } from "@/api/auth";
 import { installGuards } from "@/router";
@@ -94,6 +96,12 @@ const { beginReboot } = useReboot();
 // `/api/events` SSE connection, so it forwards `permission_request` frames
 // into the shared permission-dialog queue and re-pulls未决项 on (re)connect.
 const permissionDialog = usePermissionDialog();
+// Background-tab cue for the permission queue: while the tab is hidden, a
+// growing pending count prefixes `document.title` with a `🔔 (N)` badge so
+// the user notices the authorization request from the Chrome tab strip
+// instead of the agent hanging silently off-screen. Cleared on visibility
+// restore / queue drain. See usePermissionAlert.ts.
+const permissionAlert = usePermissionAlert(permissionDialog.queueCount);
 let disconnectGlobalEvents: (() => void) | null = null;
 /** Guards against concurrent health probes on rapid SSE error bursts. */
 let _isRebootProbing = false;
@@ -328,8 +336,10 @@ onMounted(() => {
 // /api/auth/renew so an active user is never kicked out mid-task. The
 // timer is torn down on unmount. If the tab is backgrounded and the
 // session lapses anyway, the next business call 401s → login prompt.
-const RENEW_THRESHOLD_S = 10 * 60; // renew when < 10 min left
-const KEEPALIVE_INTERVAL_MS = 60 * 1000; // check every minute
+// The threshold must stay well above the check interval, otherwise the
+// session can lapse between two checks without ever entering the window.
+const RENEW_THRESHOLD_S = 2 * 60 * 60; // renew when < 2 h left
+const KEEPALIVE_INTERVAL_MS = 30 * 60 * 1000; // check every 30 minutes
 let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
 
 function startSessionKeepAlive(): void {
@@ -454,6 +464,11 @@ async function seedQuotaWithRecovery(): Promise<void> {
  * already signed in) or after `auth.refresh()` resolves.
  */
 function startAppMount(): void {
+  // Load the extension list (its slash commands and front-end modules) now, not when the composer
+  // first needs it: a command typed at once, in any page or mode, must already be known. Silent;
+  // on failure the list stays empty and the command is treated as an ordinary message.
+  void useExtensionModes().refreshEntries();
+
   // Fetch the edition flag once (internal vs external). Best-effort and
   // non-blocking: it feeds the guided missing-cloud-API-key flow's
   // internal-vs-external branch (useCloudModelStatus.openApiKeyFlow); on
@@ -755,6 +770,7 @@ function startAppMount(): void {
 onBeforeUnmount(() => {
   disconnectGlobalEvents?.();
   disconnectGlobalEvents = null;
+  permissionAlert.stop();
   stopSessionKeepAlive();
   if (typeof document !== "undefined") {
     document.removeEventListener("visibilitychange", onVisibilityChange);

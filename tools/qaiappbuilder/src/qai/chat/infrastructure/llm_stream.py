@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import errno
 import json
 import re
@@ -93,6 +94,7 @@ from qai.chat.infrastructure.message_sanitizer import (
     sanitize_tool_messages,
 )
 from qai.chat.infrastructure.model_param_resolver import (
+    CLOUD_UNSENT_SAMPLING_KEYS,
     ModelProfile,
     TUNABLE_KEYS,
     profile_from_config_params,
@@ -104,6 +106,7 @@ from qai.chat.infrastructure.notice_text import (
 )
 from qai.platform.ids import IdGenerator
 from qai.platform.logging import get_logger
+from qai.platform.logging.llm_request_log import log_llm_request as _log_llm_request
 
 
 __all__ = [
@@ -115,6 +118,11 @@ __all__ = [
 # recorded / read.  Matches the legacy ``_runtime_limits[model_id]
 # ["max_tokens_max"]`` shape now owned by ``RuntimeLimitStorePort``.
 _MAX_TOKENS_LIMIT_KEY = "max_tokens_max"
+
+#: Body field that switches Qwen3 thinking off for one request. Verified against qai-service (qwen3.7-max,
+#: qwen3.8-flash, 2026-12-02): ``enable_thinking: false`` -> no reasoning; the ``/no_think`` soft switch in the
+#: prompt was NOT honoured (the model reasoned about the literal text instead).
+THINKING_OFF_FIELD = "enable_thinking"
 
 
 _log = get_logger(__name__)
@@ -221,16 +229,29 @@ _CHAT_CONTROL_KEYS: frozenset[str] = frozenset(
         # pure noise (and ``workspace_context_files`` can be tens of KB).
         "_session_workspace_root",
         "workspace_context_files",
+        # Persona memory (memory/SOUL.md + USER.md block, IDENTITY.md override)
+        # and the signed-in user's display name: already rendered into the
+        # system prompt by the builder. Forwarding them would send the whole
+        # persona text and the user's name to the provider as unknown
+        # top-level body fields.
+        "long_term_memory_block",
+        "persona_identity",
+        "user_display_name",
         # Per-turn runtime debug flags stashed by ``StreamChatUseCase._run``
         # from the forge-config ``service_launch`` reader (prompt_debug /
         # show_prompt_in_ui). Consumed by the use case only (console dump +
         # snapshot gate); never valid OpenAI body fields.
         "_prompt_debug",
         "_show_prompt_in_ui",
+        # Per-user-task token-ledger key stashed by ``StreamChatUseCase``.
+        "_task_id",
         # Skill body text separated from the system prompt for prompt-cache
         # stability. Consumed by ``_build_payload`` and injected as a
         # synthetic user-role message; never a valid OpenAI body field.
         "_skill_instructions",
+        # User extensions whose entry is selected this turn (route -> use
+        # case -> prompt addenda provider). Orchestration only.
+        "active_extensions",
     }
 )
 
@@ -610,6 +631,53 @@ def _extract_max_tokens_limit(body: str) -> int | None:
     if candidate < 16 or candidate > 10_000_000:
         return None
     return candidate
+
+
+#: Models whose gateway rejected ``/chat/completions`` with "Function tools with
+#: reasoning_effort are not supported ... set reasoning_effort to 'none'"
+#: (Azure GPT-5.x behind QGenie). Learned from the 400 and applied to every later
+#: request carrying tools, so the user never has to know about the parameter.
+#: Process-lifetime on purpose: a restart re-learns after one transparent retry.
+_TOOLS_NEED_EFFORT_NONE: set[tuple[str, str]] = set()
+
+
+#: Key under a model's ``params`` that records "send reasoning_effort=none with tools".
+TOOLS_EFFORT_NONE_PARAM = "tools_reasoning_effort_none"
+#: ``request.extra`` key carrying a ``Callable[[], None]`` the routing layer sets so a
+#: learned fix is written back to the model's saved config (best effort).
+_EFFORT_NONE_SINK_KEY = "__on_effort_none_learned__"
+
+
+def _params_say_tools_effort_none(request: Any) -> bool:
+    extra = getattr(request, "extra", None) or {}
+    params = extra.get("__model_params__")
+    return isinstance(params, dict) and params.get(TOOLS_EFFORT_NONE_PARAM) is True
+
+
+def _notify_effort_none_learned(request: Any, model_id: str) -> None:
+    sink = (getattr(request, "extra", None) or {}).get(_EFFORT_NONE_SINK_KEY)
+    if not callable(sink):
+        return
+    try:
+        sink()
+    except Exception:  # noqa: BLE001 - persistence must never break the chat turn
+        _log.warning(
+            "chat.llm_stream.reasoning_effort_none_persist_failed",
+            model_id=model_id,
+            exc_info=True,
+        )
+
+
+def _looks_like_tools_reasoning_effort_error(body: str) -> bool:
+    """True for the "function tools + reasoning_effort" 400 that asks for ``none``."""
+    if not body:
+        return False
+    lower = body.lower()
+    return (
+        "reasoning_effort" in lower
+        and "function tools" in lower
+        and ("'none'" in lower or '"none"' in lower or "none" in lower)
+    )
 
 
 def _looks_like_max_tokens_error(body: str) -> bool:
@@ -1081,7 +1149,62 @@ class HttpOpenAICompatibleLLMStream:
         request: LLMStreamRequest,
     ) -> AsyncIterator[StreamFrame]:
         """Open the upstream stream and yield :class:`StreamFrame` values."""
-        return self._iter(request)
+        return self._iter_with_tool_truncation_retry(request)
+
+    async def _iter_with_tool_truncation_retry(
+        self, request: LLMStreamRequest
+    ) -> AsyncIterator[StreamFrame]:
+        """Run :meth:`_iter`, retrying ONCE when a tool call is cut by ``length``.
+
+        2026-11 (external-skill max_tokens bug): when the model's output hits
+        ``max_tokens`` in the middle of a tool call's JSON arguments (typically
+        a large ``write``), the incomplete call is unusable and used to be
+        discarded with only a "truncated" notice, forcing the user to re-ask.
+        Here we instead re-issue the SAME request once with a larger
+        ``max_tokens`` (2x, capped at the family ceiling the routing layer
+        passes as ``extra["__max_tokens_ceiling__"]``).
+
+        Mechanics: ``_iter`` is given a per-call ``probe`` dict through the
+        adapter-internal ``__tool_trunc_probe__`` key. When (and only when) a
+        retry is possible, ``_finalize_sse`` records the truncation in the
+        probe and withholds the notice + END frame instead of emitting them;
+        this wrapper then runs the second attempt (no probe, so a second
+        truncation falls back to the old notice) with frame sequence numbers
+        continuing from the first. When no retry is possible (no ceiling
+        known, already at the ceiling, no max_tokens sent) the probe is never
+        armed and behaviour is byte-for-byte what it was before.
+
+        Known cosmetic trade-offs: text the model streamed before the
+        truncated call ("lead-in") was already shown and may be repeated by
+        the retry; the first attempt's partial "generating arguments" card is
+        not cancelled (it was equally orphaned before this change).
+        """
+        probe: dict[str, Any] = {}
+        first_extra = dict(request.extra or {})
+        first_extra["__tool_trunc_probe__"] = probe
+        last_sequence = -1
+        async for frame in self._iter(
+            dataclasses.replace(request, extra=first_extra)
+        ):
+            last_sequence = max(last_sequence, frame.sequence)
+            yield frame
+        retry_max_tokens = probe.get("retry_max_tokens")
+        if not (probe.get("tool_calls_truncated") and retry_max_tokens):
+            return
+        _log.warning(
+            "chat.llm_stream.tool_calls_truncated_retry",
+            model_id=probe.get("model_id"),
+            tool_names=probe.get("tool_names"),
+            max_tokens_before=probe.get("max_tokens_sent"),
+            max_tokens_retry=retry_max_tokens,
+        )
+        retry_extra = dict(request.extra or {})
+        retry_extra["max_tokens"] = int(retry_max_tokens)
+        retry_extra["__start_sequence__"] = last_sequence + 1
+        async for frame in self._iter(
+            dataclasses.replace(request, extra=retry_extra)
+        ):
+            yield frame
 
     # ------------------------------------------------------------------
     # H-3 — runtime max_tokens learning
@@ -1125,8 +1248,44 @@ class HttpOpenAICompatibleLLMStream:
     async def _iter(
         self, request: LLMStreamRequest
     ) -> AsyncIterator[StreamFrame]:
-        sequence = 0
+        # Retry attempt (see ``_iter_with_tool_truncation_retry``): continue the
+        # frame sequence from where the first attempt stopped.
+        _start_seq = (request.extra or {}).get("__start_sequence__")
+        sequence = (
+            _start_seq
+            if isinstance(_start_seq, int) and not isinstance(_start_seq, bool)
+            else 0
+        )
+        _trunc_probe = (request.extra or {}).get("__tool_trunc_probe__")
+        if not isinstance(_trunc_probe, dict):
+            _trunc_probe = None
+        # Opt-in (main agent only): the caller auto-continues a plain-text
+        # ``finish_reason=length`` reply, so the "generation truncated" notice
+        # must not be injected into the answer mid-stream; the caller shows it
+        # itself if its continuation budget runs out. Every other caller
+        # (sub-agents, discussion, summaries ...) leaves this unset and keeps
+        # getting the notice as their only truncation signal.
+        _defer_length_notice = bool(
+            (request.extra or {}).get("__defer_length_notice__")
+        )
         if self._base_url is None:
+            # A sub-agent (opt-in flag) gets a real ERROR instead of the notice text: the
+            # notice would become its "answer" and the run would end as DONE / outcome=ok
+            # while nothing ran. The main agent keeps the notice (its existing UX).
+            if (request.extra or {}).get("__no_endpoint_as_error__"):
+                async for frame in self._error_then_end(
+                    sequence=sequence,
+                    code="chat.llm.invalid_base_url",
+                    message=(
+                        f"No LLM endpoint is configured for model "
+                        f"'{request.model_hint or self._model}'. Check Settings > "
+                        "Cloud Models or the sub-agent model setting."
+                    ),
+                    retryable=False,
+                    model_id=request.model_hint or self._model,
+                ):
+                    yield frame
+                return
             yield StreamFrame.chunk(
                 frame_id=self._ids.new_id(),
                 sequence=sequence,
@@ -1186,6 +1345,48 @@ class HttpOpenAICompatibleLLMStream:
         payload = self._build_payload(request)
         headers = self._build_headers(traffic_class=traffic_class)
         model_id = payload.get("model", self._model) or self._model
+        _effort_key = (self._base_url or "", str(model_id))
+        if (
+            payload.get("tools")
+            and "reasoning_effort" not in payload
+            and (
+                _effort_key in _TOOLS_NEED_EFFORT_NONE
+                # Persisted on the model's own config by an earlier learning
+                # (``params.tools_reasoning_effort_none``), so it survives restarts.
+                or _params_say_tools_effort_none(request)
+            )
+        ):
+            payload["reasoning_effort"] = "none"
+        # The model actually sent, once per request (the turn lines carry the model the user
+        # picked, and the HTTP line names none). Shape only: no message, header or key.
+        _log_llm_request(
+            payload=payload, url=url, requested_model=request.model_hint, kind="chat"
+        )
+        _sent_model_box = (request.extra or {}).get("__sent_model_out__")
+        if isinstance(_sent_model_box, dict):
+            # Tell the turn which model went out (``chat.round`` logs it).
+            _sent_model_box["model"] = model_id
+
+        # Arm the tool-call-truncation retry only when a retry could actually
+        # help: tools were offered, a max_tokens was sent, and the routing
+        # layer told us a strictly higher ceiling exists.
+        _armed_probe: dict[str, Any] | None = None
+        if _trunc_probe is not None:
+            _sent = payload.get("max_tokens")
+            _ceiling = (request.extra or {}).get("__max_tokens_ceiling__")
+            if (
+                payload.get("tools")
+                and isinstance(_sent, int)
+                and not isinstance(_sent, bool)
+                and _sent > 0
+                and isinstance(_ceiling, int)
+                and not isinstance(_ceiling, bool)
+                and _ceiling > _sent
+            ):
+                _trunc_probe["retry_max_tokens"] = min(_sent * 2, _ceiling)
+                _trunc_probe["max_tokens_sent"] = _sent
+                _trunc_probe["model_id"] = model_id
+                _armed_probe = _trunc_probe
 
         # D5 (V1 chat_handler.py:1668-1681): track whether any content has
         # already streamed to the client. If the upstream closes a chunked
@@ -1251,6 +1452,26 @@ class HttpOpenAICompatibleLLMStream:
                             )
                         except Exception:  # noqa: BLE001
                             pass
+
+                        # Gateway refuses tools + the model's default reasoning_effort on
+                        # /chat/completions and asks for ``none``: remember the model and
+                        # transparently re-issue THIS request once with it, so the user
+                        # sees no error and needs no per-model setting.
+                        if (
+                            response.status_code == 400
+                            and payload.get("tools")
+                            and "reasoning_effort" not in payload
+                            and _looks_like_tools_reasoning_effort_error(body_text)
+                        ):
+                            _TOOLS_NEED_EFFORT_NONE.add(_effort_key)
+                            _log.info(
+                                "chat.llm_stream.reasoning_effort_none_learned",
+                                model_id=model_id,
+                            )
+                            _notify_effort_none_learned(request, model_id)
+                            async for frame in self._iter(request):
+                                yield frame
+                            return
 
                         # H-3: learn max_tokens ceiling from 400 errors so the
                         # next request for this model auto-clamps.
@@ -1380,6 +1601,8 @@ class HttpOpenAICompatibleLLMStream:
                         # pause (see _CONTENT_STALL_* docs); a no-tools turn is
                         # plain text and held to the tight budget.
                         has_tools=bool(payload.get("tools")),
+                        trunc_probe=_armed_probe,
+                        defer_length_notice=_defer_length_notice,
                     ):
                         if frame.frame_type == StreamFrameType.CHUNK:
                             emitted_content = True
@@ -1522,10 +1745,19 @@ class HttpOpenAICompatibleLLMStream:
                     "chat.llm.protocol_error_after_content",
                     error=str(exc),
                 )
+                # ``reason`` stays ``"completed"`` (the partial reply is kept),
+                # but tag the END so downstream can tell the reply was cut
+                # off by the transport rather than finished by the model.
+                # ``truncation_cause`` keeps it from being mistaken for a
+                # ``finish_reason=length`` truncation (no auto-continue).
                 yield StreamFrame.end(
                     frame_id=self._ids.new_id(),
                     sequence=sequence,
                     reason="completed",
+                    extra={
+                        "truncated": True,
+                        "truncation_cause": "stream_interrupted",
+                    },
                 )
                 return
             async for frame in self._error_then_end(
@@ -1588,6 +1820,8 @@ class HttpOpenAICompatibleLLMStream:
         request_messages: list[dict[str, Any]] | None = None,
         model_id: str | None = None,
         has_tools: bool = False,
+        trunc_probe: dict[str, Any] | None = None,
+        defer_length_notice: bool = False,
     ) -> AsyncIterator[StreamFrame]:
         sequence = start_sequence
         accumulated_tool_calls: dict[int, dict[str, Any]] = {}
@@ -1607,6 +1841,10 @@ class HttpOpenAICompatibleLLMStream:
         # tool_calls`` chunk (``length`` → discard incomplete args; otherwise
         # → emit) and which truncation / content-filter notice to append.
         last_finish_reason: str | None = None
+        # Whether the upstream sent ``data: [DONE]``.  Together with
+        # ``last_finish_reason`` this tells a properly terminated stream from
+        # a clean-but-premature upstream close (no terminal signal at all).
+        done_seen = False
 
         # H-1 — stream-health counters.  Detects the proxy-masked-error
         # case where the upstream returned HTTP 200 but never produced
@@ -1745,6 +1983,7 @@ class HttpOpenAICompatibleLLMStream:
                 continue
             data = line[len("data:") :].strip()
             if data == "[DONE]":
+                done_seen = True
                 break
             try:
                 event = json.loads(data)
@@ -1962,6 +2201,9 @@ class HttpOpenAICompatibleLLMStream:
             request_messages=request_messages,
             model_id=model_id,
             started_ts=progress_started_ts,
+            trunc_probe=trunc_probe,
+            defer_length_notice=defer_length_notice,
+            terminal_seen=done_seen or bool(last_finish_reason),
         ):
             yield frame
 
@@ -1978,6 +2220,9 @@ class HttpOpenAICompatibleLLMStream:
         request_messages: list[dict[str, Any]] | None = None,
         model_id: str | None = None,
         started_ts: dict[int, float] | None = None,
+        trunc_probe: dict[str, Any] | None = None,
+        defer_length_notice: bool = False,
+        terminal_seen: bool = True,
     ) -> AsyncIterator[StreamFrame]:
         """Terminal handling shared by the [DONE] and clean-close exits.
 
@@ -1998,9 +2243,20 @@ class HttpOpenAICompatibleLLMStream:
           silent ``completed`` END (V1 chat_handler.py:1767-1789): a proxy
           that masks an upstream error as an empty HTTP 200 must not look
           like a successful empty reply;
-        * emit a single terminal END frame carrying the final usage.
+        * emit a single terminal END frame carrying the final usage.  The
+          END is tagged ``truncated=True`` with a ``truncation_cause`` of
+          ``"length"`` (``finish_reason=length``) or ``"no_terminal_frame"``
+          (``terminal_seen`` is False: the upstream closed without ``[DONE]``
+          and without any ``finish_reason``).
         """
         emitted_notice = False
+        # Auto-continuation seam (streaming.py::_on_round_end /
+        # _drain_main_stream): tag the terminal END so the orchestration
+        # layer can detect a plain-text length-truncation and reopen one
+        # more round with a continuation nudge instead of ending the turn.
+        # ``reason`` stays ``"completed"`` — see ``StreamFrame.end``'s
+        # docstring for the tail-append convention.
+        plain_text_length_truncated = False
         if accumulated_tool_calls:
             if last_finish_reason == "length":
                 # Generation truncated mid-tool-call: arguments are
@@ -2015,6 +2271,13 @@ class HttpOpenAICompatibleLLMStream:
                     num_calls=len(accumulated_tool_calls),
                     tool_names=names,
                 )
+                if trunc_probe is not None:
+                    # Retry armed (see ``_iter_with_tool_truncation_retry``):
+                    # record the truncation and withhold the notice + END; the
+                    # wrapper re-issues the request with a larger max_tokens.
+                    trunc_probe["tool_calls_truncated"] = True
+                    trunc_probe["tool_names"] = names
+                    return
                 yield StreamFrame.chunk(
                     frame_id=self._ids.new_id(),
                     sequence=sequence,
@@ -2044,13 +2307,17 @@ class HttpOpenAICompatibleLLMStream:
             # (V1 chat_handler.py:1618-1648).  Unknown finish_reasons are
             # silent (forward compatibility).
             if last_finish_reason == "length":
-                yield StreamFrame.chunk(
-                    frame_id=self._ids.new_id(),
-                    sequence=sequence,
-                    text=make_truncation_notice(tool_name=None, language="zh"),
-                )
-                sequence += 1
+                if not defer_length_notice:
+                    yield StreamFrame.chunk(
+                        frame_id=self._ids.new_id(),
+                        sequence=sequence,
+                        text=make_truncation_notice(tool_name=None, language="zh"),
+                    )
+                    sequence += 1
+                # Still counts as "handled" when deferred, so the empty-response
+                # health check below does not mis-fire on a text-less truncation.
                 emitted_notice = True
+                plain_text_length_truncated = True
             elif last_finish_reason == "content_filter":
                 yield StreamFrame.chunk(
                     frame_id=self._ids.new_id(),
@@ -2112,11 +2379,26 @@ class HttpOpenAICompatibleLLMStream:
             model_id=model_id,
         )
 
+        end_extra: dict[str, Any] | None = None
+        if plain_text_length_truncated:
+            end_extra = {"truncated": True, "truncation_cause": "length"}
+        elif not terminal_seen:
+            # Clean close with neither ``[DONE]`` nor a ``finish_reason``:
+            # the reply may be incomplete, but it is not a length truncation.
+            _log.warning(
+                "chat.llm_stream.no_terminal_frame",
+                chunk_count=chunk_count,
+            )
+            end_extra = {
+                "truncated": True,
+                "truncation_cause": "no_terminal_frame",
+            }
         yield StreamFrame.end(
             frame_id=self._ids.new_id(),
             sequence=sequence,
             reason="completed",
             usage=usage,
+            extra=end_extra,
         )
 
     def _maybe_estimate_usage(
@@ -2401,6 +2683,18 @@ class HttpOpenAICompatibleLLMStream:
             payload["retry_after_seconds"] = float(retry_after_seconds)
         if provider_message:
             payload["provider_message"] = str(provider_message)
+        # Every cloud-stream failure the user sees passes through here: log it
+        # once, so the reason is in backend.log even after the UI is closed.
+        _log.warning(
+            "chat.llm.error_frame",
+            code=code,
+            message=str(message)[:500],
+            retryable=bool(retryable),
+            model_id=model_id,
+            param=param,
+            retry_after_seconds=retry_after_seconds,
+            provider_message=str(provider_message)[:1000] if provider_message else None,
+        )
         yield StreamFrame(
             frame_id=self._ids.new_id(),
             frame_type=StreamFrameType.ERROR,
@@ -2486,7 +2780,17 @@ class HttpOpenAICompatibleLLMStream:
         # arrays once the agentic loop wires them in.
         custom_messages = extra.pop("messages", None)
         if isinstance(custom_messages, list) and custom_messages:
-            messages = [m for m in custom_messages if isinstance(m, dict)]
+            # ``__``-prefixed keys are internal wire bookkeeping (e.g. the
+            # mid-turn ``role:user`` marker the agent loop tags injections /
+            # folded notices with); the loop strips them already, this keeps
+            # any caller from leaking one into the provider body.
+            messages = [
+                {k: v for k, v in m.items() if not k.startswith("__")}
+                if any(k.startswith("__") for k in m)
+                else m
+                for m in custom_messages
+                if isinstance(m, dict)
+            ]
 
         # Prepend the system prompt unless the assembled list already
         # opens with a system message (don't double-inject when the
@@ -2542,6 +2846,11 @@ class HttpOpenAICompatibleLLMStream:
         if flatten_flag:
             messages = flatten_tool_calls_without_signature(messages)
 
+        # Qwen thinking off (set by ProviderRoutingLLMStream from params.thinking.enabled: false); applied to
+        # the body after the generic forward loop below so nothing in ``extra`` can override it.
+        thinking_off = bool(extra.pop("__thinking_off__", False))
+        extra_body = extra.pop("__extra_body__", None)
+
         # Anthropic prompt-cache stable-prefix boundary (改动2b): the
         # ``StreamChatUseCase`` maintains a per-conversation MONOTONIC
         # tool-output aging boundary and forwards the COUNT of oldest frozen
@@ -2592,7 +2901,7 @@ class HttpOpenAICompatibleLLMStream:
         # degrading to the upstream gateway's 4096 default. ``max_tokens=None``
         # in the log = the request carries NO max_tokens (the old sub-agent bug,
         # or an intentionally-unset local model).
-        _log.info(
+        _log.debug(
             "chat.llm_stream.max_tokens_outgoing",
             model_id=model_id,
             max_tokens=resolved.get("max_tokens"),
@@ -2632,6 +2941,15 @@ class HttpOpenAICompatibleLLMStream:
                     )
 
         payload.update(resolved)
+
+        # Cloud models never get temperature / top_p (product decision): many
+        # current models reject a non-default value (400) or ignore it, and the
+        # per-model toggles were removed from the UI. The service's own
+        # defaults apply. max_tokens is unaffected. Local models keep both.
+        # (Peek, not pop: ``__is_local_model__`` is consumed just below.)
+        if not bool(extra.get("__is_local_model__", False)):
+            for _key in CLOUD_UNSENT_SAMPLING_KEYS:
+                payload.pop(_key, None)
 
         # ---- 3b. Cloud-path tool advertisement (PR-fix-cloud-tools). ----
         # When the streaming use case has populated ``extra["tools_schemas"]``
@@ -2704,6 +3022,17 @@ class HttpOpenAICompatibleLLMStream:
                 # "__flatten_no_signature__", ...) never go on the wire.
                 continue
             payload[key] = value
+
+        if isinstance(extra_body, dict):
+            for _k, _v in extra_body.items():
+                if isinstance(_k, str) and _k not in (
+                    "model", "messages", "stream", "stream_options"
+                ):
+                    payload[_k] = _v
+
+        if thinking_off:
+            payload[THINKING_OFF_FIELD] = False
+            _log.info("chat.llm_stream.qwen_thinking_off", model_id=model_id, field=THINKING_OFF_FIELD)
 
         # P7 — ``tool_choice`` integrity guard. When the caller (use case
         # extra / cloud catalog override) passed an explicit
@@ -3423,7 +3752,7 @@ def _extract_usage(event: dict[str, Any]) -> dict[str, Any] | None:
     # for Claude prompt-cache-hit/write turns. Now also surfaces whether the
     # total-completion correction fired (``prompt_corrected``) and the
     # ``reasoning_tokens`` extracted (CCD-4). Remove once root-caused.
-    _log.info(
+    _log.debug(
         "chat.diag.extract_usage",
         raw_usage=raw,
         raw_keys=sorted(raw.keys()),
@@ -3457,6 +3786,14 @@ def _extract_usage(event: dict[str, Any]) -> dict[str, Any] | None:
     # real path, while legacy hand-built stub usage dicts stay unaffected.
     if _reported_cache:
         result["provider_reported_cache"] = True
+    # Tail-appended boolean (never summed — bool keys are skipped by every
+    # usage accumulator): ``prompt_tokens`` was corrected to ``total -
+    # completion`` and therefore ALREADY includes any cached volume. Lets the
+    # per-task billing ledger tell "cache inside prompt" from the Anthropic
+    # "cache split out of prompt" shape without guessing. Emitted only when
+    # True so the majority shape stays byte-for-byte unchanged.
+    if _prompt_corrected:
+        result["prompt_includes_cache"] = True
     # 改动3: surface the observe-only cache-read volume when the corrected
     # branch zeroed ``cache_read_tokens`` (so eff-prompt math is unaffected) —
     # ONLY when positive, so the majority path (no correction / no cache) keeps

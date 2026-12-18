@@ -9,8 +9,13 @@ docs/
 todo/
 build-*
 build_*
-__pycache__
-examples/AiHubLauncher/*
 *.MD
 *.md
 tools/
+alg/
+third/
+tmp/
+assert/
+test_results
+test_results_*
+.awb

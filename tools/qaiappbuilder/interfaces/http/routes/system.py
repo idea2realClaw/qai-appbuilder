@@ -34,6 +34,7 @@ The historical migration audit lives in ``PR-030-manifest.md`` §3.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import platform
 import shutil
@@ -43,7 +44,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Query, status
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -121,6 +123,17 @@ class DiskUsageResponse(BaseModel):
     path: str
 
 
+class ContactSupportResponse(BaseModel):
+    """``POST /api/system/contact-support`` payload.
+
+    ``opened`` is ``False`` when no mail client is available (or launching it
+    failed): the UI then shows ``email`` so the user can write to it by hand.
+    """
+
+    opened: bool
+    email: str
+
+
 class EnvResponse(BaseModel):
     PYTHONPATH: str
     PATH: str
@@ -152,6 +165,13 @@ class WdacStatusResponse(BaseModel):
     enabled: bool
     umci: int
     sac: int
+
+
+class QairtVersionsResponse(BaseModel):
+    """``GET /api/system/qairt-versions`` payload."""
+
+    active_version: str | None = None
+    versions: list[str]
 
 
 # ---- Router factory -------------------------------------------------------
@@ -306,6 +326,79 @@ def build_router(*, container: "Container") -> APIRouter:
 
         st = get_wdac_status()
         return WdacStatusResponse(enabled=st.enabled, umci=st.umci, sac=st.sac)
+
+    @router.get("/qairt-versions", response_model=QairtVersionsResponse)
+    async def qairt_versions() -> QairtVersionsResponse:
+        """List installed QAIRT SDK versions from the configured SDK parent.
+
+        The canonical ``qairt_env.json`` path is resolved once by DI. Its
+        ``qairt_root`` (current installer schema) or ``qairt_sdk_root``
+        (legacy/setup schema) identifies the active version directory; sibling
+        directories are scanned with the strict numeric-version rule shared by
+        setup tooling. Missing or malformed config degrades to the platform
+        default install root and an empty version list rather than breaking the
+        chat UI.
+        """
+        from qai.platform.qairt_versions import (
+            discover_qairt_versions,
+            resolve_qairt_installation,
+        )
+
+        install_root, configured_version = resolve_qairt_installation(
+            container.qairt_env_file,
+            fallback_root=Path("C:/Qualcomm/AIStack/QAIRT"),
+        )
+        versions = discover_qairt_versions(install_root)
+        active_version = (
+            configured_version if configured_version in versions else None
+        )
+        return QairtVersionsResponse(
+            active_version=active_version,
+            versions=versions,
+        )
+
+    @router.post("/contact-support", response_model=ContactSupportResponse)
+    async def contact_support() -> ContactSupportResponse:
+        """Open the default mail client on a pre-filled message to the support address.
+
+        Done here, not with a ``mailto:`` link in the page: the backend runs on
+        the user's machine in both editions, and the desktop window refuses
+        non-http(s) navigations.
+        """
+        from qai.platform import support  # noqa: PLC0415
+
+        url = support.build_support_mailto(
+            version=_app_version(container.repo_root),
+            edition=str(container.settings.edition),
+            system=platform.system(),
+            machine=platform.machine(),
+            release=platform.release(),
+        )
+        opened = await asyncio.to_thread(support.open_support_mail, url)
+        return ContactSupportResponse(opened=opened, email=support.SUPPORT_EMAIL)
+
+    @router.get("/backend-log", response_class=PlainTextResponse)
+    async def backend_log(
+        lines: int = Query(default=2000, ge=1, le=20000),
+    ) -> PlainTextResponse:
+        """Tail of ``data/logs/backend.log`` (+ ``desktop-backend.log``), credentials masked.
+
+        For the "copy / export backend log" menu items, so a user can attach it
+        to a problem report. Behind the normal session gate.
+        """
+        from qai.platform import support  # noqa: PLC0415
+
+        header = (
+            f"QAI Appbuilder {_app_version(container.repo_root)} ({container.settings.edition})",
+            f"OS: {platform.system()} {platform.release()} ({platform.machine()})",
+        )
+        text = await asyncio.to_thread(
+            support.backend_log_text,
+            container.data_paths.root / "logs",
+            lines=lines,
+            header=header,
+        )
+        return PlainTextResponse(text, media_type="text/plain; charset=utf-8")
 
     return router
 

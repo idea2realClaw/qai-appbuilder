@@ -1,4 +1,4 @@
-# 🤖 QAI AppBuilder
+# 🤖 QAI Appbuilder
 
 > **专为 Snapdragon® X-Series PC 打造的本地优先 AI 工作站，构建于干净的 DDD / Clean Architecture 内核之上。核心亮点包括：在骁龙 NPU 上原生运行的端侧 App Builder 工作台（ASR / TTS）、AI 驱动的 QNN 模型转换与优化技能（Model Builder）、多 Agent 流式聊天，以及构建型 Vue 3 WebUI。**
 
@@ -10,7 +10,7 @@
 
 ---
 
-> 一页速查表覆盖安装、构建与运行 QAI AppBuilder 的常用命令。（另有一个可选的、仅供开发者的 Tauri 桌面壳，详见下文。）
+> 一页速查表覆盖安装、构建与运行 QAI Appbuilder 的常用命令。（另有一个可选的、仅供开发者的 Tauri 桌面壳，详见下文。）
 
 ---
 
@@ -57,7 +57,7 @@
 
 ## 🏛️ 架构总览
 
-QAI AppBuilder 已**全面重写为 Clean Architecture / DDD 应用**。代码按限界上下文组织于 `src/qai/`，应用入口层在 `apps/`，薄协议适配层在 `interfaces/`，出厂资产在 `factory/`。
+QAI Appbuilder 已**全面重写为 Clean Architecture / DDD 应用**。代码按限界上下文组织于 `src/qai/`，应用入口层在 `apps/`，薄协议适配层在 `interfaces/`，出厂资产在 `factory/`。
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
@@ -94,7 +94,7 @@ QAI AppBuilder 已**全面重写为 Clean Architecture / DDD 应用**。代码�
 
 ## 🧩 App Builder —— 一键运行端侧 AI 模型
 
-> **在骁龙 NPU 上使用 AI 模型最快的方式。** App Builder 在聊天界面中嵌入了一个工作台，每个模型都是位于 `factory/chat_features/app-builder/models/<id>/` 的自包含 **Model Pack**。上传图片 / 录音 / 输入文字，点击 **Run** 即可拿到结果，并由对应查看器渲染。所有推理通过 QAI AppBuilder + QNN HTP 在本机完成——**输入数据不上传**。
+> **在骁龙 NPU 上使用 AI 模型最快的方式。** App Builder 在聊天界面中嵌入了一个工作台，每个模型都是位于 `factory/chat_features/app-builder/models/<id>/` 的自包含 **Model Pack**。上传图片 / 录音 / 输入文字，点击 **Run** 即可拿到结果，并由对应查看器渲染。所有推理通过 QAI Appbuilder + QNN HTP 在本机完成——**输入数据不上传**。
 
 ### 快速上手
 
@@ -190,7 +190,7 @@ QAI AppBuilder 已**全面重写为 Clean Architecture / DDD 应用**。代码�
 
 ## 🌟 核心亮点：Model Builder 技能
 
-> **QAI AppBuilder 的核心能力之一** —— 一个内置聊天技能（`factory/chat_features/model-builder/`），让你借助云端 LLM，通过自然语言对话完成 AI 模型到高通骁龙 NPU 的转换、量化与验证全流程。
+> **QAI Appbuilder 的核心能力之一** —— 一个内置聊天技能（`factory/chat_features/model-builder/`），让你借助云端 LLM，通过自然语言对话完成 AI 模型到高通骁龙 NPU 的转换、量化与验证全流程。
 
 > ### ⚠️ 适用范围说明
 >
@@ -287,7 +287,7 @@ AI 会自动完成源模型下载、ONNX 导出、多精度转换、推理执行
 
 ### 前置要求
 
-`Setup.bat` 自动安装全部环境：QAIRT SDK（~2 GB）、Visual Studio 2022 C++ ARM64 构建工具、用于 QNN 转换器的 x86_64 Python 3.10 venv，以及 ARM64 Python 3.13 运行时。若只需聊天 / App Builder，可给 `Setup.bat` 传 `--no-builder` 跳过转换工具链。
+`Setup.bat` 默认只装快速基础运行时（Python 3.13 venv + 依赖），足以用预编译模型做聊天 / App Builder。需要转换模型时，用 `Setup.bat --builder` 追加转换工具链：QAIRT SDK（~2 GB）、Visual Studio 2022 C++ 构建工具，以及用于 QNN 转换器的 x86_64 Python 3.10 venv。其它按需组件：`--voice-models`、`--git`、`--frontend`；`--full` 一次装全部。
 
 ---
 
@@ -346,7 +346,7 @@ AI 会自动完成源模型下载、ONNX 导出、多精度转换、推理执行
 
 ## 🚀 安装
 
-> **平台：** Windows on Snapdragon（ARM64）下 `Setup.bat` 自动把 `uv`、Python 3.13 ARM64、PortableGit、Node.js 下载到 `%LOCALAPPDATA%\QAIModelBuilder\` —— **无需管理员权限，无需手动安装 Python**；Linux 下由 `setup.sh` 检测并安装。
+> **平台：** Windows on Snapdragon（ARM64）下 `Setup.bat` 自动把 `uv`、Python 3.13 ARM64 下载到 `%LOCALAPPDATA%\QAIModelBuilder\`（传 `--git` / `--frontend` / `--full` 时还会装 PortableGit、Node.js） —— **无需管理员权限，无需手动安装 Python**；Linux 下由 `setup.sh` 检测并安装。
 
 ### Windows
 
@@ -374,9 +374,9 @@ bash start.sh
 
 | Windows | Linux  | 作用 |
 |------|------|------|
-| `Setup.bat` | `setup.sh` | **唯一安装入口。** Windows：下载 `uv`、安装 Python 3.13（默认 ARM64；`--arch x64` 可装 x64 版）、在 `%LOCALAPPDATA%\QAIModelBuilder\envs\.venv_arm64_313`（或 `.venv_x64_313`）建 venv、安装运行时依赖、初始化 `data/`，并安装 PortableGit / Node+pnpm / QAIRT SDK / VS 2022 / TTS 数据 / WebView2；可选参数 `--arch arm64|x64`、`--no-builder`、`--dev`、`--desktop`、`--no-pause`。Linux：复用系统 Python 3.12 / Node.js / pnpm，建 `envs/venv`，安装 QAIRT SDK 与依赖，初始化 `data/`；可选参数仅 `--no-frontend`。 |
+| `Setup.bat` | `setup.sh` | **唯一安装入口。** Windows：下载 `uv`、安装 Python 3.13（默认 ARM64；`--arch x64` 可装 x64 版）、在项目目录下的 `envs\.venv_arm64_313`（或 `.venv_x64_313`）建 venv、安装运行时依赖、初始化 `data/`，并安装 WebView2。按需组件（默认不装）：QAIRT SDK / VS 2022（`--builder`）、TTS 数据（`--voice-models`）、PortableGit（`--git`）、Node+pnpm（`--frontend`），`--full` 一次启用全部；其它参数 `--arch arm64|x64`、`--dev`、`--desktop`、`--no-pause`。Linux：建 `envs/venv`（Python 3.12），安装 QAIRT SDK 与依赖，初始化 `data/`；默认跳过前端安装/构建，传 `--frontend` 可自动搭建项目本地 Node/pnpm（`scripts/setup/node_bootstrap.sh`）并一并构建。 |
 | `Start.bat` | `start.sh` | 启动服务（受监管）。端口**不硬编码**——探测回退列表，把真实 URL 写入 `data/runtime/server.endpoint.json`。Windows 自动开浏览器并支持 `--reload` 热重载；Linux 下用 `--port N` 覆盖端口，`Ctrl+C` 停止。 |
-| `Build.bat` | *(无独立脚本，见上方手动命令)* | 把 Vue 3 SPA 构建到 `frontend/dist/`（pnpm）。Windows 支持 `--full`（typecheck+lint+test）、`--install`、`--clean`、`--desktop`；Linux 下前端构建已内嵌在 `setup.sh` 中，单独重新构建需手动跑 `pnpm -C frontend build`。 |
+| `Build.bat` | `build.sh` | 把 Vue 3 SPA 构建到 `frontend/dist/`（pnpm）。两边都支持 `--full`（typecheck+lint+test）、`--install`、`--clean`；`build.sh` 会自己搭建项目本地 Node.js/pnpm（`scripts/setup/node_bootstrap.sh`），`--desktop` 会被忽略（Tauri 仅 Windows 支持）。 |
 | `Console.bat` | *(无独立脚本，用 `source envs/venv/bin/activate`)* | 打开已激活宿主架构 venv 的交互式 shell。 |
 | `Uninstall.bat` | *(无独立脚本，手动删除 `envs/`)* | 卸载器——回滚 `Setup.bat` 装在项目目录外的内容；**不删除 `data/`**。 |
 
@@ -387,7 +387,7 @@ bash start.sh
 
 安装完成后，双击 **`Start.bat`**（或启动桌面 App；Linux 下运行 `bash start.sh`）。服务会绑定 `factory/config/ports.json` 中定义的后端端口（所有端口的单一真源；被占用时从该文件回退到其它候选端口）并自动打开浏览器。真实 URL 写入 `data/runtime/server.endpoint.json`。
 
-> 改了**后端**？重启 `Start.bat` / `bash start.sh` 即可（Python 解释执行，无构建步骤）。改了**前端**？Windows 先跑 `Build.bat` 再 `Start.bat`；Linux 重新执行 `bash setup.sh` 后 `bash start.sh`。
+> 改了**后端**？重启 `Start.bat` / `bash start.sh` 即可（Python 解释执行，无构建步骤）。改了**前端**？跑 `Build.bat` / `bash build.sh`，然后(重新)启动 `Start.bat` / `bash start.sh`。
 
 ---
 
@@ -398,7 +398,7 @@ bash start.sh
 **Route1** 是当前内置的默认云端 provider，无需自行申请 API Key、开箱即用，方便快速体验本系统的功能。**Route1 为每个Qualcomm账号分配了固定额度的 token 用量**：额度用尽后该 provider 将不可用，可切换到你自己配置的第三方云端模型（见下文接入步骤）。如需长期 / 大量使用，建议接入自有的云端模型 provider。
 
 
-> **QAI AppBuilder 可以接入任意 OpenAI 兼容的第三方云端 AI 模型**（如 OpenAI、Azure OpenAI、DeepSeek、通义千问、Kimi 等），用于模型转换、驱动 [LLM 多模型 Agent Pipeline](#llm-多模型-agent-pipeline) 自主编排本地 App Builder Pack。
+> **QAI Appbuilder 可以接入任意 OpenAI 兼容的第三方云端 AI 模型**（如 OpenAI、Azure OpenAI、DeepSeek、通义千问、Kimi 等），用于模型转换、驱动 [LLM 多模型 Agent Pipeline](#llm-多模型-agent-pipeline) 自主编排本地 App Builder Pack。
 
 ### 接入步骤
 
@@ -506,7 +506,6 @@ Skill 是插件扩展机制，分为两类，设计上彼此隔离：
 | `file-manager` | 文件系统操作 |
 | `weather` | 中国城市天气查询 |
 | `read-arxiv-paper` | 阅读并摘要 arXiv 论文 |
-| `email-163-com` | 163 邮箱收发 |
 
 ### 使用方式
 
@@ -549,7 +548,7 @@ use_for: 适用场景描述
 | **操作系统** | Ubuntu 22.04 / 24.04（x86_64 或 aarch64，如 QCS8300 等骁龙 IoT 板卡） |
 | **处理器**（HTP/NPU 推理） | aarch64 上的 Qualcomm HTP，需 `qcom-fastrpc1` 包提供 `libcdsprpc.so`（`setup.sh` 会检测并给出安装指引；若已安装但缺 unversioned symlink，`setup.sh` 会自动创建） |
 | **Python** | 系统需预先安装 3.12（`sudo apt install python3.12 python3.12-venv`）；aarch64 额外需 `python3.12-dev`（编译 onnxsim 用） |
-| **Node.js / pnpm** | Node.js ≥ 22、pnpm ≥ 9（构建前端所需；`--no-frontend` 可跳过） |
+| **Node.js / pnpm** | Linux 下不需要——发布包已自带预编译的 `frontend/dist`；只有它缺失时，`setup.sh` / `build.sh` 才会搭建项目本地 Node 22 + pnpm 11.9.0（`scripts/setup/node_bootstrap.sh`，完全落在 `envs/` 下）。`setup.sh --frontend` 强制重新编译，`--no-frontend` 跳过。Linux 包在 Windows 上用 `installer\package_linux.ps1` 打包 |
 | **编译工具**（仅 aarch64） | `cmake` + `build-essential`（C++ 编译器），用于源码编译 onnxsim==0.4.36（该版本无 aarch64 预编译 wheel） |
 | **QAIRT SDK** | 由 `setup.sh` 自动下载安装到 `~/qairt/<version>`（或 `$QAIRT_SDK_ROOT`） |
 
@@ -602,13 +601,13 @@ use_for: 适用场景描述
 
 **Q：App Builder 在云端还是本机推理？**
 
-**始终在本机。** 每个 Pack 都通过 QAI AppBuilder + QNN HTP 在本地 NPU 运行。输入永不离开本机；云端 LLM（如使用）只能看到你主动发送的结果摘要文本。
+**始终在本机。** 每个 Pack 都通过 QAI Appbuilder + QNN HTP 在本地 NPU 运行。输入永不离开本机；云端 LLM（如使用）只能看到你主动发送的结果摘要文本。
 
 ---
 
 ## 📄 许可证
 
-QAI AppBuilder 采用 BSD 3-Clause "New" or "Revised" License 授权。详情请查阅 [LICENSE](LICENSE) 文件。
+QAI Appbuilder 采用 BSD 3-Clause "New" or "Revised" License 授权。详情请查阅 [LICENSE](LICENSE) 文件。
 
 ---
 

@@ -50,10 +50,16 @@ public:
         return port_;
     }
 
+    const std::string &get_host() const
+    {
+        return host_;
+    }
+
 private:
     int argc_;
     char **argv_;
     int port_ = 8910;
+    std::string host_ = "0.0.0.0";
     bool loadModel = false;
     IModelConfig model_config_;
 };
@@ -67,12 +73,15 @@ inline bool Config::Process()
     CLI::App app{"Genie API Service - Powerful Local LLM Service"};
     app.footer("\nSupport: https://github.com/quic/ai-engine-direct-helper");
 
-    app.add_option("-c,--config_file", config_file, "Path to the config file.");
+    app.add_option("-c,--config_file", config_file, "Path to the config file. Only resolves the model path; "
+                   "pass -l/--load_model to actually load it.");
     app.add_option("--adapter", model_config_.loraAdapter, "the adapter of lora");
 
-    app.add_flag("-l,--load_model", loadModel, "Load the model and also load additional models listed in service_config.json.");
+    app.add_flag("-l,--load_model", loadModel, "Actually load the model specified by -c at service startup. "
+                 "Without this flag, no model is loaded until a chat/HTTP request triggers LoadModelByName().");
     app.add_flag("-a,--all_text", model_config_.outputAllText, "Output all text includes tool calls text.");
-    app.add_flag("-t,--enable_thinking", model_config_.enableThinking, "Enable thinking mode.");
+    app.add_flag("-t,--enable_thinking", model_config_.enableThinking,
+                 "Think on every turn within the adaptive budget (token-level budget on GGUF only; prompt-level on QNN and Harmony).");
     app.add_flag("-g,--prompt_debug", model_config_.enablePromptDebug, "Enable prompt compression optimization debug logs. (Repeat for level 2: -g -g)");
     app.add_flag("-v,--version", version, "Print version info and exit.");
 
@@ -84,6 +93,9 @@ inline bool Config::Process()
     app.add_option("-f,--logfile", log_path, "log file path, it's a option");
     app.add_option("--lora_alpha", model_config_.loraAlpha, "lora Alpha Value");
     app.add_option("-p,--port", port_, "Port used for running");
+    app.add_option("-H,--host", host_,
+                   "Host/IP address to bind the HTTP server to (default: 0.0.0.0, binds all "
+                   "network interfaces). Set to 127.0.0.1 to restrict access to the local machine only.");
 
     try
     {
@@ -131,9 +143,6 @@ inline bool Config::Process()
                     .parent_path()
                     .generic_string();
 #ifdef __ANDROID__
-    // Android 上 argv[0] 固定是字符串 "main"、App 进程的 getcwd() 恒为 "/"，
-    // 上面推导出的 argv0_root_dir 毫无意义；改为从 -c 参数指向的配置文件路径向上两级反推
-    // （模型根目录/模型目录/config.json），推导失败（层级不足）时回退到 argv0_root_dir。
     std::string derived_root_dir = File::DeriveAncestorDir(config_file, CurrentDir, 2);
     RootDir = derived_root_dir.empty() ? argv0_root_dir : derived_root_dir;
 #else
@@ -158,4 +167,4 @@ inline bool Config::Process()
     return true;
 }
 
-#endif //CONFIG_H
+#endif

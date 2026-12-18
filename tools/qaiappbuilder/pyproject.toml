@@ -28,6 +28,11 @@ classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
   "License :: Other/Proprietary License",
+  # Never published: this is a locally run application, and the installer /
+  # Setup.bat only install its dependencies (`uv pip install -r
+  # pyproject.toml`), never the project itself. PyPI rejects any upload that
+  # carries this classifier.
+  "Private :: Do Not Upload",
   "Operating System :: Microsoft :: Windows",
   "Operating System :: MacOS",
   "Operating System :: POSIX :: Linux",
@@ -57,6 +62,10 @@ dependencies = [
   "websockets>=13,<17",
   "httpx>=0.27,<1.0",
   "anyio>=4.4,<5.0",
+  # MCP SDK: capped below 2.0 -- mcp 2.x removed ``mcp.server.fastmcp`` which
+  # the MCP client/installer (chat/adapters/mcp_client.py) relies on.
+  "mcp>=1.19,<2.0",
+  "packaging>=24.0",  # Qualcomm skill wheel requirement/version checks
 
   # data / serialization
   "pydantic>=2.7,<3.0",
@@ -71,10 +80,10 @@ dependencies = [
   "alembic>=1.13,<2.0",                    # schema migrations (S2/S6)
 
   # crypto / secrets
-  # ARM64 (Windows aarch64) note: vendor/whl/ pins cryptography 45.0.5
-  # (PyPI revoked 45.x cp313 ARM64; the vendored wheel is the only source).
-  # 46.0.x is available on PyPI as a fallback.  47.0+ are sdist-only and
-  # require Rust + OpenSSL toolchain.  Upper bound stays below 47.
+  # ARM64 (Windows aarch64) note: PyPI has win_arm64 wheels only up to
+  # 46.0.3; later releases there are sdist-only (Rust + crates.io).  What
+  # keeps ARM64 on a wheel is `[tool.uv.pip] only-binary` below, not this
+  # bound.  Upper bound stays below 47.
   "cryptography>=45,<47",
   "keyring>=25,<26",                       # OS-level credential store (PR-013)
   # SSH remote deployment (qai.remote_deploy): paramiko 5.x is the stable
@@ -114,12 +123,39 @@ dependencies = [
   # token counting (chat compaction trigger precise sizing).
   # ``qai.chat.application._token_estimate_helpers.precise_text_tokens`` uses
   # tiktoken to exactly size large new user messages for the compaction-trigger
-  # ``实发`` decision. Loaded OFFLINE: the BPE vocab files are vendored under
-  # ``vendor/tiktoken/`` and the helper sets ``TIKTOKEN_CACHE_DIR`` to that dir,
-  # so no network fetch (offline → SSLError otherwise). The ARM64 cp313 wheel is
-  # vendored in ``vendor/whl/``. Lazily imported + fully try/except-guarded, so a
-  # missing wheel degrades to a coarse ``len//2`` estimate (never crashes chat).
-  "tiktoken>=0.12.0,<1.0",
+  # ``实发`` decision. Loaded OFFLINE when ``vendor/tiktoken/`` exists (the helper
+  # sets ``TIKTOKEN_CACHE_DIR`` to it), otherwise tiktoken tries the network.
+  # Lazily imported + fully try/except-guarded, so a missing package or vocab
+  # degrades to a coarse ``len//2`` estimate (never crashes chat).
+  # Windows ARM64: PyPI publishes NO win_arm64 wheel for tiktoken (the sdist needs
+  # a Rust toolchain), so it is not a hard requirement there. Exact counting then
+  # comes from ``qai.platform.bpe`` (pure Python, same token ids), which needs the
+  # ``regex`` package below and the cl100k_base vocabulary that the backend fetches
+  # from OpenAI's official URL on first start (SHA-256 verified).
+  # ``platform_machine`` is ``ARM64`` on Windows ARM64 and ``AMD64`` on x64.
+  "tiktoken>=0.12.0,<1.0; platform_machine != 'ARM64'",
+  # Used by ``qai.platform.bpe`` (tiktoken's own dependency, so it is already present
+  # wherever tiktoken is; listed explicitly because ARM64 does not install tiktoken).
+  # Has a native cp313 win_arm64 wheel on PyPI.
+  "regex>=2023.10.3",
+
+  # QAI Appbuilder inference binding (NPU). Windows ARM64 only: PyPI has a native
+  # cp313 ``win_arm64`` wheel. Do NOT widen the marker to AMD64: the PyPI
+  # ``win_amd64`` wheel is not a real x64 build and fails to load on an x64 CPU
+  # ("DLL initialization routine failed"); x64 installs the ``<version>.1`` wheel
+  # from the GitHub release instead (see Setup.bat / installer/_setup_env.bat).
+  # The lower bound is the minimum extension version of the QAIRT SDK pinned in
+  # ``scripts/qairt_release.json`` (``QairtVersion.minimum_appbuilder``); a unit
+  # test keeps the two in step. A fresh install gets the newest release below 3;
+  # an existing install is not upgraded just because Setup runs again.
+  # The package caps numpy (``numpy<=2.4.4``), which is why it is resolved here
+  # together with everything else instead of being installed with ``--no-deps``.
+  "qai-appbuilder>=2.48.40,<3; sys_platform == 'win32' and platform_machine == 'ARM64'",
+
+  # Qualcomm AI Hub model compilation and profiling cloud service.
+  # China AI Hub currently rejects 0.56.x; keep the CLI/SDK on the newest
+  # server-supported release until that deployment accepts 0.56.x.
+  "qai-hub>=0.55.0,<0.56.0",
 
   # tools / process
   "psutil>=6.0,<8.0",
@@ -186,7 +222,7 @@ dev = [
 
   # test
   "pytest>=8.3,<10.0",
-  "pytest-asyncio>=0.23,<2.0",
+  "pytest-asyncio>=1.0,<2.0",
   "pytest-cov>=5.0,<8.0",
   "pytest-mock>=3.14,<4.0",
   "hypothesis>=6.112,<7.0",
@@ -234,16 +270,6 @@ typing = [
 ]
 
 # Claude Code SDK backend (V1 file checkpoint/rewind parity).
-# Optional / platform-specific: the ``claude_agent_sdk`` drives the native
-# ``claude`` CLI subprocess to support TRUE on-disk file checkpoint/rewind
-# (``ClaudeSDKClient.rewind_files``).  Kept OUT of the core ``dependencies``
-# per the AGENTS.md cross-platform constraint — a cloud-only / Linux install
-# is never forced to pull it, and the SDK provider is import-guarded so a
-# deployment without this extra silently runs the pure-HTTP CC adapter.
-# The wheel ships in ``vendor/whl/`` for the ARM64 cp313 dev env.
-cc-sdk = [
-  "claude-agent-sdk>=0.1.72,<1.0",
-]
 
 # -----------------------------------------------------------------------------
 # CLI entry points
@@ -318,6 +344,19 @@ exclude = [
   "/docs/40-security/scripts/tmp",
   "/docs/40-security/scripts/.pytest_cache",
 ]
+
+# -----------------------------------------------------------------------------
+# uv pip (read by every `uv pip ...` run from this directory: installer
+# _setup_env.bat, Setup.bat). An end-user machine must never compile a
+# native package: no Rust / C toolchain, and the build would download its own
+# dependencies (crates.io) through networks that already block it.
+# -----------------------------------------------------------------------------
+[tool.uv.pip]
+# cryptography: Windows ARM64 wheels exist only up to 46.0.3 (46.0.4-46.0.7 are
+# sdist-only there), so without this uv picks the newest 46.0.x and builds it
+# from source. Wheel-only makes it pick the newest version that has a wheel
+# for the platform, and newer ones automatically once they ship ARM64 wheels.
+only-binary = ["cryptography"]
 
 # =============================================================================
 # Linting / formatting (ruff)
@@ -403,16 +442,6 @@ ignore = [
 ]
 # `__init__.py` re-exports
 "**/__init__.py" = ["F401", "F403"]
-# CC SDK provider: the ``claude_agent_sdk`` is an OPTIONAL dependency, so its
-# imports MUST be lazy / in-function (import guard — PLC0415) so a deployment
-# without the ``cc-sdk`` extra still imports the module and falls back to the
-# HTTP adapter. The SDK message→frame mapper and the V1-parity error-code
-# classifier inherently fan out into many branches/returns (PLR0911/PLR0912).
-# Structured logging keeps the ``error=`` field convention used across the
-# context (TRY300/TRY400) rather than re-raising.
-"src/qai/ai_coding/infrastructure/providers/claude_code_sdk.py" = [
-  "PLC0415", "PLR0911", "PLR0912", "TRY300", "TRY400",
-]
 # Inventory scripts may print and use os.system-style calls.
 "scripts/dev/inventory/**" = ["T201", "S603", "S607", "PLR0915", "PLR0912", "C901"]
 # Setup-time scripts: console-style tools that print progress, spawn pip/uv,
@@ -487,11 +516,15 @@ addopts = [
   "-m", "not http_routes",
 ]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
   # Tier markers
   "unit: unit-level tests (no I/O, no network, no fs writes)",
   "integration: integration tests (DB, FS, FastAPI TestClient)",
   "e2e: end-to-end tests (browser, full stack)",
+  "ui: E2E tests that drive a browser (Playwright) against the built frontend/dist",
+  "install: E2E tests that run Setup.bat / Build.bat / Start.bat (slow, network)",
+
   "contract: contract tests (port double-adapter parity)",
   # Platform / environment selectors
   "release: release packaging / strip verification",
@@ -499,6 +532,11 @@ markers = [
   "windows_only: only on Windows",
   "linux_only: only on Linux",
   "darwin_only: only on macOS / Darwin",
+  # E2E platform selectors: a test carrying one of these runs ONLY on that platform
+  # (enforced in tests/e2e/conftest.py). No marker = runs on every platform.
+  "win_arm64: E2E test valid only on Windows ARM64",
+  "win_x64: E2E test valid only on Windows x64",
+  "linux_arm64: E2E test valid only on Linux ARM64",
   "qairt: requires QAIRT toolchain (skipped without it)",
   "network: tests requiring real network (skipped by default)",
   "subprocess: spawns a real child process (best-effort, may be slow / OS-bound)",

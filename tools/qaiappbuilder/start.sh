@@ -53,6 +53,12 @@ if [[ ! -d "$VENV" ]]; then
   exit 1
 fi
 
+# Without the built web UI the server only answers {"detail":"Not Found"}.
+if [[ ! -f "$REPO_ROOT/frontend/dist/index.html" ]]; then
+  echo "[start] WARNING: frontend/dist/ is missing - the web page will show {\"detail\":\"Not Found\"}." >&2
+  echo "[start]          Build it with 'bash build.sh' (or 'bash setup.sh --frontend'), then restart." >&2
+fi
+
 # shellcheck source=/dev/null
 source "$VENV/bin/activate"
 export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT"
@@ -62,7 +68,9 @@ export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT"
 # while leaving unrelated processes alone.
 python -m apps.cli._endpoint_helper cleanup-stale || true
 
-echo "[start] QAIModelBuilder starting at http://127.0.0.1:$PORT"
+echo "[start] Open the UI at http://localhost:$PORT"
+echo "[start] Remote host: ssh -L $PORT:127.0.0.1:$PORT <user>@<server>"
+echo "[start] Then open http://localhost:$PORT in your local browser."
 echo "[start] Press Ctrl+C to stop."
 echo ""
 

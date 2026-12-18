@@ -70,6 +70,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from qai.chat.application.ports import (
     ContextCompressionPort,
+    ModelContextWindowPort,
     ToolResultTruncatorPort,
 )
 from qai.chat.application.use_cases._agentic_kernel import (
@@ -103,7 +104,18 @@ __all__ = [
     "ToolExecutionItem",
     "ToolExecutor",
     "build_send_wire",
+    "MID_TURN_USER_META_KEY",
 ]
+
+#: Wire-dict key marking a ``role:user`` row that CONTINUES the current turn
+#: rather than starting a new one: a mid-turn user injection (the "inject"
+#: button) or a folded background notice. The context compressor and the
+#: wire rebuilders use it to find the turn's REAL user prompt (a plain
+#: "last ``role:user``" scan would land on the injection / notice and hand the
+#: real prompt + every tool round before it to the droppable history).
+#: Internal only: :func:`build_send_wire` strips it, so it never reaches a
+#: provider payload.
+MID_TURN_USER_META_KEY: str = "__mid_turn_user__"
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +143,10 @@ def build_send_wire(
     Shallow per-message copies keep the growing ``wire_messages`` (which
     carries the sentinel + display-only fields for UI parity) untouched.
     """
-    _display_only = ("created_at", "request_id", "usage", "duration_ms")
+    _display_only = (
+        "created_at", "request_id", "usage", "duration_ms",
+        MID_TURN_USER_META_KEY,
+    )
     send: list[dict[str, Any]] = []
     for m in wire_messages:
         if not isinstance(m, dict):
@@ -638,6 +653,7 @@ class SingleAgentTurnKernel:
     __slots__ = (
         "_compress_threshold_ratio",
         "_compressor",
+        "_context_windows",
         "_truncator",
     )
 
@@ -649,12 +665,14 @@ class SingleAgentTurnKernel:
         compress_threshold_ratio: float = (
             INTER_ROUND_COMPRESS_THRESHOLD_RATIO
         ),
+        context_windows: ModelContextWindowPort | None = None,
     ) -> None:
         self._compressor = compressor
         self._truncator = truncator
         self._compress_threshold_ratio = min(
             max(compress_threshold_ratio, 0.1), 1.0
         )
+        self._context_windows = context_windows
 
     @property
     def truncator(self) -> ToolResultTruncatorPort | None:
@@ -733,8 +751,14 @@ class SingleAgentTurnKernel:
         # ``max_rounds == 0`` means UNLIMITED (no artificial cap); the loop
         # runs until the model finishes (no tool calls), is aborted, or hits
         # the no-progress circuit breaker.  A positive value caps the loop.
+        #
+        # ``max_rounds`` counts every kernel iteration (each follow-up model
+        # round after the initial response), INCLUDING the empty-completion /
+        # length-truncation auto-retry rounds that ``on_round_end`` requests;
+        # transport-level retries inside one model call are not counted.
         _unlimited = max_rounds == 0
         _upper = max_rounds if not _unlimited else 2**31
+        _last_round_text = ""
         for round_no in range(1, _upper + 1):
             # ① abort check — stop BEFORE opening another LLM turn.
             if abort_check is not None and abort_check():
@@ -757,6 +781,7 @@ class SingleAgentTurnKernel:
                     threshold_ratio=self._compress_threshold_ratio,
                     preserve_tail=COMPRESS_PRESERVE_TAIL,
                     log_context=compress_log_context,
+                    context_windows=self._context_windows,
                 )
 
             # ②-bis mid-turn user injection seam (V2 enhancement). Fires in the
@@ -779,6 +804,8 @@ class SingleAgentTurnKernel:
                     injected_msg: dict[str, Any] = {
                         "role": "user",
                         "content": injected_content,
+                        # Continues the current turn (see the key's doc).
+                        MID_TURN_USER_META_KEY: True,
                     }
                     if assistant_timestamp is not None:
                         injected_msg["created_at"] = assistant_timestamp()
@@ -832,6 +859,7 @@ class SingleAgentTurnKernel:
             if drain.error_seen:
                 return
             round_text = "".join(drain.text_parts).strip()
+            _last_round_text = round_text
 
             # END-frame policy hook (main loop): usage accumulation / empty-
             # completion retry / no-progress. Fires
@@ -994,6 +1022,19 @@ class SingleAgentTurnKernel:
                 )
                 return
 
+        # Reached only when the loop ran out WITHOUT any terminal event: the
+        # LAST round was consumed by an ``on_round_end`` retry ``continue``
+        # (empty completion / length truncation).  Every other exit above
+        # ``return``s, so this cannot double-fire ⑦.  Surface the cap so the
+        # caller still emits its terminal notice + END instead of the turn
+        # ending silently.
+        if not _unlimited and max_rounds > 0:
+            yield KernelMaxRoundsReached(
+                round_no=max_rounds,
+                max_rounds=max_rounds,
+                last_text=_last_round_text,
+            )
+
     async def _drain_round(
         self,
         round_no: int,
@@ -1031,6 +1072,12 @@ class SingleAgentTurnKernel:
             if abort_check is not None and abort_check():
                 drain.aborted = True
                 return
+            if frame.frame_type is StreamFrameType.LIVENESS_PULSE:
+                # On-device keep-alive pulse: internal to the transport (the
+                # main loop's ``abortable_frames`` already swallows it; the
+                # discussion-speaker stream is not wrapped). Never a
+                # passthrough / content frame. Cloud streams never emit it.
+                continue
             if frame.frame_type is StreamFrameType.CHUNK:
                 text = frame.payload.get("text", "")
                 if isinstance(text, str) and text:

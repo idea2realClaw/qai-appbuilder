@@ -11,6 +11,7 @@
 #include <string>
 #include <chrono>
 #include <unordered_map>
+#include <map>
 #include <mutex>
 #include <atomic>
 #include <condition_variable>
@@ -19,10 +20,16 @@
 #include <utility>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <algorithm>
+#include <iterator>
+#include <limits>
 #include <vector>
 #include <fstream>
+#if defined(_WIN32) || defined(__linux__) || defined(__ANDROID__)
+#include <malloc.h>   // _msize() / malloc_usable_size() for the output buffer pool
+#endif
 
 #include "BuildId.hpp"
 #include "DynamicLoadUtil.hpp"
@@ -37,6 +44,9 @@
 #ifdef _WIN32
 #include <io.h>
 #endif
+// Library-only parts of Utils.hpp (QAIAppSvc also includes it, and the ndk-build defines
+// DLL_EXPORTS for QAIAppSvc too, so DLL_EXPORTS cannot tell the two apart).
+#define QAI_LIBAPPBUILDER_TU 1
 #include "Utils/Utils.hpp"
 
 #if !defined(__ANDROID__) && !defined(__linux__)
@@ -69,9 +79,16 @@ static void* sg_systemLibraryHandle{nullptr};
 static QNN_INTERFACE_VER_TYPE sg_qnnInterface;
 
 QnnHtpDevice_Infrastructure_t *gs_htpInfra(nullptr);
-static bool gs_isGpu = false;
-static bool gs_isCpu = false;
-static bool sg_perf_global = false;
+// Atomic: written by the loading thread (ModelInitializeEx), read by SetPerfProfileGlobal /
+// RelPerfProfileGlobal, which in a QAIAppSvc child may run on the command thread while
+// another model loads asynchronously.
+static std::atomic<bool> gs_isGpu{false};
+static std::atomic<bool> gs_isCpu{false};
+bool sg_perf_global = false;
+// Active perf profile state: sg_perf_global is the authoritative intent flag.
+// sg_perf_profile_value stores the profile string for apply-on-init of new contexts.
+std::string sg_perf_profile_value;
+std::mutex sg_perf_mutex;  // protects sg_powerConfigIds, sg_perf_global, sg_perf_profile_value
 
 // Intentionally process-lifetime allocated (never enters CRT static
 // destruction).  If atexit / ShutdownAllModels() runs, the map is drained
@@ -382,8 +399,23 @@ bool putQnnApp(std::string model_name,
     return false;
   }
 }
+std::string PendingPerfProfileIntent() {
+    std::lock_guard<std::mutex> lock(sg_perf_mutex);
+    return sg_perf_global ? sg_perf_profile_value : std::string();
+}
+
+// Internal (not exported, not in the public header): per-call "Time:" traces are
+// only built and printed when DEBUG logging is on. TimerHelper itself keeps the
+// released 2.51.40 layout and exports (ABI); the gate lives at the call sites.
+bool TimerTraceActive() {
+    return qnn::log::isLogInitialized() &&
+           qnn::log::getLogLevel() >= QNN_LOG_LEVEL_DEBUG;
+}
+
 void SetProcInfo(std::string proc_name, uint64_t epoch) {
     setEpoch(epoch);
+    // Only QAIAppSvc processes call this: they share stdout with the parent.
+    qnn::log::utils::logEnableCrossProcessLock();
     g_ProcName = proc_name;
 }
 
@@ -403,6 +435,8 @@ bool SetLogLevel(int32_t log_level, const std::string log_path) {
         std::string STD_ERR = log_path + "\\log_err.txt";
         if (freopen(STD_OUT.c_str(), "w+", stdout) == nullptr) {
             QNN_WARN("Failed to redirect stdout to %s", STD_OUT.c_str());
+        } else {
+            qnn::log::utils::logSetStdoutRedirected();
         }
         if (freopen(STD_ERR.c_str(), "w+", stderr) == nullptr) {
             QNN_WARN("Failed to redirect stderr to %s", STD_ERR.c_str());
@@ -445,25 +479,75 @@ bool SetPerfProfileGlobal(const std::string& perf_profile) {
         return true;
     }
 #endif
-    // In cross-process mode the model lives in the Svc child process, so the
-    // perf profile must be applied there. Forward to all Svc processes; if any
-    // exist, that is authoritative and we return its result. With no Svc process
-    // (pure in-process mode) fall through to apply it locally.
-    if (!sg_proc_info_map.empty()) {
-        return TalkToSvc_SetPerfProfileGlobal(perf_profile);
+    // As in the release: when only in-process GPU/CPU models are loaded the HTP perf profile
+    // does not apply, and any value is accepted. gs_isGpu/gs_isCpu only describe the LAST
+    // loaded model, so also require that no HTP context has published a power-config id;
+    // otherwise an HTP model loaded earlier in the same process would be skipped.
+    // Check the ids and record the intent under ONE lock: an HTP context initializing in
+    // between would otherwise miss the intent.
+    if (sg_proc_info_map.empty() && (gs_isGpu || gs_isCpu)) {
+        std::lock_guard<std::mutex> lock(sg_perf_mutex);
+        if (getAllPowerConfigIdsLocked().empty()) {
+            // Still record a valid intent, so an HTP context loaded later in this process
+            // (or in this Svc child) picks it up on init.
+            if (perf_profile == "burst" || perf_profile == "high_performance") {
+                sg_perf_profile_value = perf_profile;
+                sg_perf_global = true;
+            }
+            QNN_DEBUG("Skipping HTP performance profile for GPU/CPU backend");
+            return true;
+        }
     }
-
-    if (nullptr == sg_backendHandle) {
-        QNN_ERR("SetPerfProfileGlobal::initialize one model before set perf profile!\n");
+    if (perf_profile != "burst" && perf_profile != "high_performance") {
+        QNN_ERR("SetPerfProfileGlobal: invalid perf profile '%s'.\n", perf_profile.c_str());
         return false;
     }
 
-    if (gs_isGpu || gs_isCpu) {
-        QNN_DEBUG("Skipping HTP performance profile for GPU backend");
-        return true;
+    // The intent is process-wide: record it first, so contexts loaded later in this
+    // process and Svc children created later both pick it up (see initializePerformance
+    // and TalkToSvc_Initialize).
+    {
+        std::lock_guard<std::mutex> lock(sg_perf_mutex);
+        sg_perf_profile_value = perf_profile;
+        sg_perf_global = true;
     }
 
+    // Cross-process mode: models living in Svc children get it there. A process may
+    // also hold in-process contexts at the same time, so fall through for those.
+    bool ok = true;
+    const bool haveSvc = !sg_proc_info_map.empty();
+    if (haveSvc) {
+        ok = TalkToSvc_SetPerfProfileGlobal(perf_profile) && ok;
+    }
+
+    // Check for an initialized in-process HTP context under the lock BEFORE touching the
+    // backend globals. A context publishes its power-config ids at the end of
+    // initializePerformance, i.e. after sg_backendHandle, sg_qnnInterface and
+    // gs_isGpu/gs_isCpu were written. Testing sg_backendHandle alone is not enough: in a
+    // QAIAppSvc child the 'l' command calls this on the command thread while another
+    // model's async load may be between writing sg_backendHandle and sg_qnnInterface, and
+    // calling deviceGetInfrastructure through a not-yet-assigned interface crashes.
+    std::lock_guard<std::mutex> lock(sg_perf_mutex);  // also guards gs_htpInfra (written in initializePerformance)
+    const std::vector<uint32_t> ids = getAllPowerConfigIdsLocked();
+    if (ids.empty()) {
+        if (!haveSvc) {
+            QNN_INFO("SetPerfProfileGlobal: no in-process HTP power config yet, intent recorded -- will apply on context init.\n");
+        }
+        return ok;  // no in-process HTP context yet (or a GPU/CPU one): applied on its init
+    }
+    // Non-empty ids mean at least one in-process HTP context exists. Apply to it even if
+    // the most recently loaded model is GPU/CPU (gs_isGpu/gs_isCpu only track the last load),
+    // through the gs_htpInfra cached by initializePerformance together with the ids.
+
     if (nullptr == gs_htpInfra) {
+        // Not expected (initializePerformance caches it before publishing ids). Never query
+        // through sg_qnnInterface when the last loaded model is GPU/CPU: it then points at
+        // that backend, whose deviceGetInfrastructure returns UNSUPPORTED_FEATURE. Keep the
+        // release behaviour instead: the intent is recorded, report success.
+        if (gs_isGpu || gs_isCpu) {
+            QNN_DEBUG("SetPerfProfileGlobal: no cached HTP infrastructure, intent recorded");
+            return ok;
+        }
         QnnDevice_Infrastructure_t deviceInfra = nullptr;
         Qnn_ErrorHandle_t devErr = sg_qnnInterface.deviceGetInfrastructure(&deviceInfra);
 
@@ -476,9 +560,7 @@ bool SetPerfProfileGlobal(const std::string& perf_profile) {
 
     QnnHtpDevice_PerfInfrastructure_t perfInfra = gs_htpInfra->perfInfra;
     QNN_INF("PERF::SetPerfProfileGlobal");
-    sg_perf_global = true;
-
-    return boostPerformance(perfInfra, perf_profile, getAllPowerConfigIds());
+    return boostPerformance(perfInfra, perf_profile, ids) && ok;
 }
 
 bool RelPerfProfileGlobal() {
@@ -490,33 +572,43 @@ bool RelPerfProfileGlobal() {
         return true;
     }
 #endif
-    // Mirror SetPerfProfileGlobal: forward to Svc processes in cross-process mode.
-    if (!sg_proc_info_map.empty()) {
-        return TalkToSvc_RelPerfProfileGlobal();
+    // Mirror SetPerfProfileGlobal: Svc children and in-process contexts both.
+    const bool haveSvc = !sg_proc_info_map.empty();
+    bool ok = true;
+    if (haveSvc) {
+        ok = TalkToSvc_RelPerfProfileGlobal() && ok;
     }
 
-    if (gs_isGpu) {
-        return true;
-    }
+    std::lock_guard<std::mutex> lock(sg_perf_mutex);
+    const bool wasSet = sg_perf_global;
+    sg_perf_global = false;
+    sg_perf_profile_value.clear();
 
-    if (false == sg_perf_global) {
+    if (haveSvc && nullptr == sg_backendHandle) {
+        return ok;  // every model lives in a Svc child
+    }
+    // Decide on the published HTP power-config ids, not on gs_isGpu/gs_isCpu: those only
+    // describe the LAST loaded model, so HTP -> Set -> load CPU/GPU model -> Rel used to
+    // return early and leave the HTP context voted at BURST.
+    const std::vector<uint32_t> ids = getAllPowerConfigIdsLocked();
+    if (!wasSet) {
+      if (ids.empty() && (gs_isGpu || gs_isCpu)) {
+        return ok;  // only non-HTP contexts in this process: nothing to release (as in the release)
+      }
       QNN_ERR("You should set perf profile before you release it!\n");
       return false;
     }
 
-    // issue#109/#4: never dereference a null HTP infrastructure handle. This
-    // can happen if the backend/context was released between Set and Rel.
-    if (nullptr == gs_htpInfra) {
-      QNN_ERR("RelPerfProfileGlobal::HTP infrastructure is not available (context released?)\n");
-      sg_perf_global = false;
-      return false;
+    // Nothing was applied in this process: only a recorded intent (Set before any load),
+    // a non-HTP context (.dll model / CPU), or an apply that failed at init. issue#109/#4:
+    // never dereference a null HTP infrastructure handle.
+    if (ids.empty() || nullptr == gs_htpInfra) {
+      return ok;
     }
 
-    sg_perf_global = false;
     QnnHtpDevice_PerfInfrastructure_t perfInfra = gs_htpInfra->perfInfra;
     QNN_INF("PERF::RelPerfProfileGlobal");
-
-    return resetPerformance(perfInfra, getAllPowerConfigIds());
+    return resetPerformance(perfInfra, ids) && ok;
 }
 
 void QNN_ERR(const char* fmt, ...) {
@@ -633,6 +725,205 @@ void QNN_DBG(const char* fmt, ...) {
 #endif
     
     va_end(argp);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Output buffer pool (see LibAppBuilder.hpp).
+///
+/// Only blocks handed out by QNN_OutputPoolAlloc() are tracked ('live'); anything else passed to
+/// QNN_OutputPoolRelease() is a plain malloc block and is simply free()'d. Every pool block is a
+/// plain malloc() block, so releasing it with free() directly is memory-safe: it only loses the
+/// recycling and leaves a stale 'm_live' entry behind. A stale entry can never make the pool hand
+/// out a block smaller than it believes: release() checks the allocator's usable size before
+/// recycling a tracked address (see blockUsableSize()).
+/////////////////////////////////////////////////////////////////////////////
+namespace {
+
+// Usable size of a malloc() block, or SIZE_MAX if the platform cannot tell (then the live table
+// is trusted as-is).
+inline size_t blockUsableSize(void* p) {
+#if defined(_WIN32)
+    return _msize(p);
+#elif defined(__linux__) || defined(__ANDROID__)
+    return malloc_usable_size(p);
+#else
+    (void)p;
+    return (std::numeric_limits<size_t>::max)();
+#endif
+}
+
+class OutputBufferPool {
+public:
+    static OutputBufferPool& instance() {
+        // Intentionally leaked: NumPy arrays may release their buffers during interpreter /
+        // process teardown, after static destructors have run.
+        static OutputBufferPool* s_pool = new OutputBufferPool();
+        return *s_pool;
+    }
+
+    void* alloc(size_t size) {
+        const size_t maxIdle = m_maxIdleBytes.load(std::memory_order_relaxed);
+        if (maxIdle == 0 || size < kMinPooledBytes || size > maxIdle) {
+            return malloc(size);
+        }
+        const size_t cap = (size + kGranularity - 1) / kGranularity * kGranularity;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            // Smallest idle block that fits, but not wastefully larger (<= 25% slack).
+            auto it = m_idle.lower_bound(cap);
+            if (it != m_idle.end() && it->first - cap <= cap / 4) {
+                void* p = it->second;
+                m_idleBytes -= it->first;
+                m_live[p] = it->first;
+                m_idle.erase(it);
+                return p;
+            }
+        }
+        void* p = malloc(cap);
+        if (nullptr == p) {
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_live[p] = cap;
+        return p;
+    }
+
+    void release(void* ptr) {
+        if (nullptr == ptr) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            auto it = m_live.find(ptr);
+            if (it != m_live.end()) {
+                const size_t cap = it->second;
+                m_live.erase(it);
+                // Guard against a stale entry: if a pool block was free()'d directly and the
+                // allocator later reused its address for a smaller block that is now released
+                // here, recycling it as a 'cap'-byte block would overflow the heap. Free it instead.
+                if (blockUsableSize(ptr) < cap) {
+                    QNN_WAR("QNN_OutputPoolRelease: stale pool entry for %p (a pool block was free()'d "
+                            "directly); freeing it without recycling.\n", ptr);
+                } else if (m_idleBytes + cap <= m_maxIdleBytes.load(std::memory_order_relaxed)) {
+                    m_idle.emplace(cap, ptr);
+                    m_idleBytes += cap;
+                    return;
+                }
+                // Stale entry or pool full: fall through and free (already untracked).
+            }
+        }
+        free(ptr);
+    }
+
+    void trim() {
+        std::multimap<size_t, void*> idle;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            idle.swap(m_idle);
+            m_idleBytes = 0;
+        }
+        for (auto& kv : idle) {
+            free(kv.second);
+        }
+    }
+
+    // Change the idle-size limit at runtime (0 disables pooling). Idle blocks above the new limit
+    // are freed, largest first. Blocks currently owned by callers are not affected; they go back
+    // to the pool on release only if they fit the new limit. Returns the previous limit in MB.
+    size_t setLimitMB(unsigned long long mb) {
+        const size_t newBytes = clampMB(mb) * kMB;
+        std::vector<void*> evicted;
+        size_t oldBytes = 0;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            oldBytes = m_maxIdleBytes.exchange(newBytes, std::memory_order_relaxed);
+            while (m_idleBytes > newBytes && !m_idle.empty()) {
+                auto it = std::prev(m_idle.end());
+                m_idleBytes -= it->first;
+                evicted.push_back(it->second);
+                m_idle.erase(it);
+            }
+        }
+        for (void* p : evicted) {
+            free(p);
+        }
+        return oldBytes / kMB;
+    }
+
+    size_t limitMB() const { return m_maxIdleBytes.load(std::memory_order_relaxed) / kMB; }
+
+    size_t idleBytes() {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        return m_idleBytes;
+    }
+
+private:
+    OutputBufferPool() {
+        unsigned long long mb = kDefaultPoolMB;
+        if (const char* env = getenv("QAI_APPBUILDER_OUTPUT_POOL_MB")) {
+            while (*env == ' ' || *env == '\t') {
+                ++env;
+            }
+            if (*env != '-' && *env != '\0') {
+                char* end = nullptr;
+                errno = 0;
+                const unsigned long long v = strtoull(env, &end, 10);
+                if (end != env && errno != ERANGE) {
+                    mb = v;
+                }
+            }
+        }
+        m_maxIdleBytes.store(clampMB(mb) * kMB, std::memory_order_relaxed);
+    }
+
+    // Clamp to 64 GB and to what size_t can hold (32-bit builds).
+    static size_t clampMB(unsigned long long mb) {
+        constexpr unsigned long long kSizeMaxMB =
+            static_cast<unsigned long long>((std::numeric_limits<size_t>::max)()) / kMB;
+        constexpr unsigned long long kCapMB = (kMaxPoolMB < kSizeMaxMB) ? kMaxPoolMB : kSizeMaxMB;
+        return static_cast<size_t>((mb > kCapMB) ? kCapMB : mb);
+    }
+
+    static constexpr size_t kMB             = 1024 * 1024;
+    static constexpr size_t kMinPooledBytes = 256 * 1024;
+    static constexpr size_t kGranularity    = 64 * 1024;
+    static constexpr unsigned long long kDefaultPoolMB = 256;
+    static constexpr unsigned long long kMaxPoolMB     = 64ull * 1024ull;  // 64 GB cap against overflow
+
+    std::mutex                           m_mutex;
+    std::unordered_map<void*, size_t>    m_live;   // pool blocks currently owned by callers
+    std::multimap<size_t, void*>         m_idle;   // capacity -> recyclable block
+    size_t                               m_idleBytes = 0;     // guarded by m_mutex
+    std::atomic<size_t>                  m_maxIdleBytes{0};   // written under m_mutex, read lock-free in alloc()
+};
+}  // namespace
+
+void*  QNN_OutputPoolAlloc(size_t size)    { return OutputBufferPool::instance().alloc(size); }
+void   QNN_OutputPoolRelease(void* ptr)    { OutputBufferPool::instance().release(ptr); }
+void   QNN_OutputPoolTrim()                { OutputBufferPool::instance().trim(); }
+size_t QNN_OutputPoolSetLimitMB(size_t mb) { return OutputBufferPool::instance().setLimitMB(mb); }
+size_t QNN_OutputPoolGetLimitMB()          { return OutputBufferPool::instance().limitMB(); }
+size_t QNN_OutputPoolGetIdleBytes()        { return OutputBufferPool::instance().idleBytes(); }
+
+// Give back the output buffers an inference call appended to 'outputBuffers' (from index
+// 'outputsBefore' on) and drop them from both vectors. Used when the call is reported as failed
+// after outputs were produced: callers treat a failed call as "no outputs" and never free them
+// (QAIAppSvc even reads the vectors after a failure, so they must be emptied, not only freed).
+// Buffers that live in caller-owned shared memory are not ours to free.
+static void discardProducedOutputs(std::vector<uint8_t*>& outputBuffers, std::vector<size_t>& outputSize,
+                                   size_t outputsBefore, size_t sizesBefore,
+                                   bool shareMemoryOutputs, bool pooledOutputs) {
+    if (!shareMemoryOutputs) {
+        for (size_t k = outputsBefore; k < outputBuffers.size(); k++) {
+            if (pooledOutputs) {
+                QNN_OutputPoolRelease(outputBuffers[k]);
+            } else {
+                free(outputBuffers[k]);
+            }
+        }
+    }
+    if (outputBuffers.size() > outputsBefore) outputBuffers.resize(outputsBefore);
+    if (outputSize.size() > sizesBefore)      outputSize.resize(sizesBefore);
 }
 
 bool CreateShareMemory(std::string share_memory_name, size_t share_memory_size) {
@@ -855,7 +1146,7 @@ bool ModelInitializeEx(const std::string& model_name, const std::string& proc_na
         return app->reportError("Binary update/execution failure");
     }
 
-    timerHelper.Print("model_initialize " + model_name);
+    if (TimerTraceActive()) timerHelper.Print("model_initialize " + model_name);
 
     if (!putQnnApp(model_name, std::move(app))) {
       QNN_ERR("ModelInitializeEx: failed to register initialized model: %s\n", model_name.c_str());
@@ -871,7 +1162,8 @@ bool ModelInitializeEx(const std::string& model_name, const std::string& proc_na
 bool ModelInferenceEx(std::string model_name, std::string proc_name, std::string share_memory_name,
                       std::vector<uint8_t*>& inputBuffers, std::vector<size_t>& inputSize,
                       std::vector<uint8_t*>& outputBuffers, std::vector<size_t>& outputSize,
-                      std::string& perfProfile, size_t graphIndex, size_t share_memory_size=0) {
+                      std::string& perfProfile, size_t graphIndex, size_t share_memory_size=0,
+                      bool pooledOutputs=false) {
     auto operation = RuntimeOperationGuard::acquire();
     if (!operation) {
         QNN_ERR("ModelInferenceEx: runtime is shutting down.\n");
@@ -879,7 +1171,7 @@ bool ModelInferenceEx(std::string model_name, std::string proc_name, std::string
     }
     bool result = true;
 
-    QNN_INFO("LibAppBuilder::ModelInference: %s \n", model_name.c_str());
+    QNN_DEBUG("LibAppBuilder::ModelInference: %s \n", model_name.c_str());
 
 #ifdef __linux__
     if (isForkedChildWithInheritedQnnState()) {
@@ -906,17 +1198,28 @@ bool ModelInferenceEx(std::string model_name, std::string proc_name, std::string
         return false;
     }
 
-    if (qnn_app::StatusCode::SUCCESS != app->executeGraphsBuffers(inputBuffers, outputBuffers, outputSize, perfProfile, graphIndex, share_memory_size)) {
+    // Same rule as QnnInferenceEngine::executeGraphsBuffers(): a single '12345' in outputSize means
+    // the outputs are packed into the caller's shared memory (see QAIAppSvc ModelRun()).
+    const bool   shareMemoryOutputs = (outputSize.size() == 1 && outputSize[0] == 12345);
+    const size_t outputsBefore      = outputBuffers.size();
+    const size_t sizesBefore        = shareMemoryOutputs ? 0 : outputSize.size();  // the marker is consumed
+
+    if (qnn_app::StatusCode::SUCCESS != app->executeGraphsBuffers(inputBuffers, outputBuffers, outputSize, perfProfile, graphIndex, share_memory_size, pooledOutputs)) {
         app->reportError("Inference failure");
         result = false;
     }
 
     if (!putQnnApp(model_name, std::move(app))) {
         QNN_ERR("ModelInferenceEx: failed to restore model after inference: %s\n", model_name.c_str());
+        // The outputs (if any) were produced, but the call is reported as failed, and callers never
+        // free outputs of a failed call: release them here, or they leak (pooled blocks would also
+        // stay in the pool's live table forever).
+        discardProducedOutputs(outputBuffers, outputSize, outputsBefore, sizesBefore,
+                               shareMemoryOutputs, pooledOutputs);
         return false;
     }
 
-    timerHelper.Print("model_inference " + model_name);
+    if (TimerTraceActive()) timerHelper.Print("model_inference " + model_name);
 
     return result;
 }
@@ -958,7 +1261,8 @@ bool ModelDestroyEx(std::string model_name, std::string proc_name) {
     // free functions here; that was the source of double-free risks when
     // the destructor also released the same handles.
     auto status = app->shutdown();
-    timerHelper.Print("model_destroy " + model_name);
+    QNN_OutputPoolTrim();  // idle pooled output blocks are likely sized for this model
+    if (TimerTraceActive()) timerHelper.Print("model_destroy " + model_name);
 
     return (qnn_app::StatusCode::SUCCESS == status);
 }
@@ -1006,6 +1310,13 @@ bool LibAppBuilder::ModelInference(std::string model_name, std::vector<uint8_t*>
                                    std::string& perfProfile, size_t graphIndex, size_t share_memory_size){
     std::vector<size_t> inputSize;
     return ModelInferenceEx(model_name, "", "", inputBuffers, inputSize, outputBuffers, outputSize, perfProfile, graphIndex, share_memory_size);
+}
+
+bool LibAppBuilder::ModelInferencePooled(std::string model_name, std::vector<uint8_t*>& inputBuffers,
+                                         std::vector<uint8_t*>& outputBuffers, std::vector<size_t>& outputSize,
+                                         std::string& perfProfile, size_t graphIndex){
+    std::vector<size_t> inputSize;
+    return ModelInferenceEx(model_name, "", "", inputBuffers, inputSize, outputBuffers, outputSize, perfProfile, graphIndex, 0, true);
 }
 
 std::string LibAppBuilder::ModelInferenceAsync(std::string model_name, std::string proc_name,

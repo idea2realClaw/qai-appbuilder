@@ -22,17 +22,6 @@ import time
 import numpy as np
 from qai_appbuilder import appbuilder
 
-# Suppress the benign native "Error 0x200: failed to close queue" line that the
-# HTP/fastRPC runtime writes to fd 2 at DSP-queue teardown. It bypasses the QNN
-# logger and sys.stderr, so only an fd-2 filter can hide it. Installed here (at
-# import) so every consumer of qai_appbuilder is covered. Opt out with
-# QAI_KEEP_QUEUE_WARNING=1. Never let this break the import.
-try:
-    from qai_appbuilder import _stderr_filter
-    _stderr_filter.install()
-except Exception:
-    pass
-
 QNN_SYSTEM_LIB = "QnnSystem.dll"
 QNN_LIB_EXT = ".dll"
 QNN_LIB_PRE = ""
@@ -623,6 +612,13 @@ class PerfProfile:
     """
     Set the HTP perf profile.
     file:///C:/Qualcomm/AIStack/QNN/2.19.0.240124/docs/QNN/general/htp/htp_backend.html?highlight=rpc_control_latency#qnn-htp-performance-infrastructure-api
+
+    .. note::
+        The per-call ``perf_profile`` argument of ``Inference()`` is accepted for
+        backward compatibility but has no effect (in earlier builds, up to the first 2.51.40
+        release, it was applied and overrode a global profile). A non-DEFAULT value logs
+        one WARN per process, visible only at log level WARN or higher. Use
+        ``SetPerfProfileGlobal()`` / ``RelPerfProfileGlobal()`` and pass DEFAULT.
     """
     DEFAULT             = "default"     # not change the perf profile.
     HIGH_PERFORMANCE    = "high_performance"
@@ -632,8 +628,10 @@ class PerfProfile:
     def SetPerfProfileGlobal(perf_profile):
         """
         Set the perf profile globally. We can set HTP to 'burst' and keep it for running inference several times, the use RelPerfProfileGlobal to reset it.
-        You should keep the 'perf_profile' parameter of function 'Inference()' as 'PerfProfile.DEFAULT' for the class QNNContext & QNNContextProc. If not, this
-        global setting will be overwritten.
+        Keep the 'perf_profile' parameter of 'Inference()' as 'PerfProfile.DEFAULT' for QNNContext & QNNContextProc.
+        Call it after QNNConfig.Config(); before Config() it does nothing. A call made before the first model is
+        loaded is recorded and applied on load. (Earlier builds, up to the first 2.51.40 release: such a call is ignored, and a non-DEFAULT
+        per-call value overwrites this global setting.)
         """
         global g_runtime
         if g_runtime == Runtime.GPU:
@@ -659,6 +657,50 @@ class PerfProfile:
             appbuilder.rel_perf_profile()
         except Exception as e:
             print(f"[WARN] Failed to release perf profile: {e}")
+
+
+class OutputPool:
+    """
+    Control the output buffer pool used by ``QNNContext.Inference()``.
+
+    Output arrays of 256 KB or more are taken from a process-wide pool. When an array is
+    garbage-collected its memory goes back to the pool instead of to the OS, so the next
+    inference does not pay the page-fault cost again (this matters for large outputs such as LLM
+    logits). The trade-off: up to ``GetLimitMB()`` MB (default 256) of released output memory can
+    stay allocated in the process after the arrays are gone.
+
+    - The pool is enabled by default. Set the environment variable
+      ``QAI_APPBUILDER_OUTPUT_POOL_MB`` before the first inference (``0`` disables it), or call
+      ``SetLimitMB()`` at runtime.
+    - Idle memory is also released whenever a model is destroyed.
+    - ``QNNContextProc`` (separate-process models) does not use the pool.
+    """
+
+    @staticmethod
+    def Trim():
+        """Free all idle pool memory now (arrays still in use are not affected)."""
+        appbuilder.output_pool_trim()
+
+    @staticmethod
+    def SetLimitMB(mb):
+        """
+        Set the maximum idle pool size in MB; 0 disables pooling. Idle memory above the new limit
+        is freed immediately. Returns the previous limit in MB.
+        """
+        mb = int(mb)
+        if mb < 0:
+            raise ValueError("OutputPool.SetLimitMB: mb must be >= 0")
+        return appbuilder.output_pool_set_limit_mb(mb)
+
+    @staticmethod
+    def GetLimitMB():
+        """Return the maximum idle pool size in MB."""
+        return appbuilder.output_pool_get_limit_mb()
+
+    @staticmethod
+    def GetIdleBytes():
+        """Return the number of bytes currently held idle by the pool."""
+        return appbuilder.output_pool_get_idle_bytes()
 
 
 class QNNConfig:
@@ -796,7 +838,7 @@ class _QNNContextBase:
 
     def getOutputName(self, graph_index: int = 0):
         return self._call_ctx_getter("getOutputName", graph_index)
-    
+
     def getProfilingEvent(self, eventType):
         self._ensure_live("getProfilingEvent")
         return self.m_context.getProfilingEvent(eventType)
@@ -883,7 +925,10 @@ class QNNContext(_QNNContextBase):
         self.model_name = model_name
         self.input_data_type = input_data_type
         self.output_data_type = output_data_type
-        self._is_onnx_model = str(model_path).lower().endswith(".onnx")
+        model_suffix = os.path.splitext(str(model_path))[1].lower()
+        self._is_onnx_model = model_suffix == ".onnx"
+        self._is_tflite_model = model_suffix == ".tflite"
+        self._is_executorch_model = model_suffix == ".pte"
 
         self._validate_model_path()
 
@@ -892,17 +937,118 @@ class QNNContext(_QNNContextBase):
             _register_context(self)
             return
 
+        if self._is_tflite_model:
+            self._validate_tflite_options(
+                is_async=is_async,
+                deviceID=deviceID,
+                coreIdsStr=coreIdsStr,
+                enable_graphs=enable_graphs,
+            )
+            if sys.platform.startswith("win"):
+                context_type = getattr(appbuilder, "TFLiteCpuContext", None)
+                if context_type is None:
+                    raise RuntimeError(
+                        "Windows CPU TFLite support is disabled in this qai_appbuilder build. "
+                        "Build with APPBUILDER_ENABLE_TFLITE_CPU=ON and TFLITE_ROOT."
+                    )
+                self.m_context = context_type(model_name, model_path)
+            else:
+                context_type = getattr(appbuilder, "TFLiteQnnContext", None)
+                if context_type is None:
+                    raise RuntimeError(
+                        "TFLite support is disabled in this qai_appbuilder build. "
+                        "Build on Linux ARM64 with APPBUILDER_ENABLE_TFLITE=ON, "
+                        "TFLITE_ROOT, and QNN_SDK_ROOT."
+                    )
+                if backend_lib_path == "None":
+                    backend_lib_path = ""
+                self.m_context = context_type(model_name, model_path, backend_lib_path)
+            _register_context(self)
+            return
+
+        if self._is_executorch_model:
+            self._validate_executorch_options(
+                is_async=is_async,
+                deviceID=deviceID,
+                coreIdsStr=coreIdsStr,
+                enable_graphs=enable_graphs,
+            )
+            context_type = getattr(appbuilder, "ExecuTorchContext", None)
+            if context_type is None:
+                raise RuntimeError(
+                    "ExecuTorch support is disabled in this qai_appbuilder build. "
+                    "Build with APPBUILDER_ENABLE_EXECUTORCH=ON and EXECUTORCH_ROOT."
+                )
+            if backend_lib_path == "None":
+                backend_lib_path = ""
+            self.m_context = context_type(model_name, model_path, backend_lib_path)
+            _register_context(self)
+            return
+
         backend_lib_path, system_lib_path = self._resolve_lib_paths(backend_lib_path, system_lib_path)
+
 
         self.m_context = appbuilder.QNNContext(model_name, model_path, backend_lib_path, system_lib_path,
                                               is_async, input_data_type, output_data_type, deviceID, coreIdsStr, list(enable_graphs) if enable_graphs else [])
         _register_context(self)
+
+    @staticmethod
+    def _validate_tflite_options(*, is_async, deviceID, coreIdsStr, enable_graphs):
+        unsupported = []
+        if is_async:
+            unsupported.append("is_async")
+        if deviceID not in (0, None):
+            unsupported.append("deviceID")
+        if coreIdsStr not in ("", "None", None):
+            unsupported.append("coreIdsStr")
+        if enable_graphs:
+            unsupported.append("enable_graphs")
+        if unsupported:
+            raise ValueError(
+                ".tflite models do not support QNN-only options: " + ", ".join(unsupported)
+            )
+
+    @staticmethod
+    def _validate_executorch_options(*, is_async, deviceID, coreIdsStr, enable_graphs):
+        unsupported = []
+        if is_async:
+            unsupported.append("is_async")
+        if deviceID not in (0, None):
+            unsupported.append("deviceID")
+        if coreIdsStr not in ("", "None", None):
+            unsupported.append("coreIdsStr")
+        if enable_graphs:
+            unsupported.append("enable_graphs")
+        if unsupported:
+            raise ValueError(
+                ".pte models do not support QNN-only options: " + ", ".join(unsupported)
+            )
 
     #@timer
     def Inference(self, input, perf_profile=PerfProfile.DEFAULT, graphIndex=0):
         if self._is_onnx_model:
             self._ensure_live("Inference")
             return self.m_context.Inference(input)
+
+        if self._is_tflite_model:
+            if perf_profile != PerfProfile.DEFAULT:
+                raise ValueError(".tflite models do not support performance profiles")
+            if graphIndex != 0:
+                raise ValueError(".tflite models expose a single graph; graphIndex must be 0")
+            return self._inference_and_reshape(
+                input,
+                lambda _in: self.m_context.Inference(_in, graphIndex),
+                graph_index=graphIndex,
+            )
+
+        if self._is_executorch_model:
+            if perf_profile != PerfProfile.DEFAULT:
+                raise ValueError(".pte models do not support performance profiles")
+            return self._inference_and_reshape(
+                input,
+                lambda _in: self.m_context.Inference(_in, graphIndex),
+                graph_index=graphIndex,
+            )
 
         return self._inference_and_reshape(
             input,
@@ -914,10 +1060,17 @@ class QNNContext(_QNNContextBase):
         """True when the loaded model is a *.onnx file served by onnxruntime(-qnn)."""
         return self._is_onnx_model
 
+    def isTFLiteModel(self):
+        """True when the loaded model is served by the native TFLite/QNN delegate."""
+        return self._is_tflite_model
+
+    def isExecuTorchModel(self):
+        """True when the loaded model is served by the native ExecuTorch runtime."""
+        return self._is_executorch_model
+
     def getProviderMode(self):
-        """For .onnx models return 'qnn-htp' (NPU/HTP) or 'cpu'.
-        For .bin/.dlc QNN models return 'qnn'."""
-        if self._is_onnx_model:
+        """Return the provider mode reported by the selected alternate backend."""
+        if self._is_onnx_model or self._is_tflite_model or self._is_executorch_model:
             return self.m_context.getProviderMode()
         return "qnn"
 

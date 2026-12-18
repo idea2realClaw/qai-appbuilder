@@ -41,7 +41,6 @@ import { useUiStore, type ToolMode } from "@/stores/ui";
 import { useVoiceInput, VOICE_ENGINES } from "@/composables/useVoiceInput";
 import { useContextUsage } from "@/composables/chat/useContextUsage";
 import { useForgeConfig } from "@/composables/useForgeConfig";
-import { useSkillsStore } from "@/stores/skills";
 import { useConversationsStore } from "@/stores/conversations";
 import { useClaudeCode } from "@/composables/useClaudeCode";
 import { useOpenCode } from "@/composables/useOpenCode";
@@ -90,6 +89,7 @@ import ModeFrameCoding from "./toolbar-modes/ModeFrameCoding.vue";
 import ModeFrameTranslate from "./toolbar-modes/ModeFrameTranslate.vue";
 import ModeFramePpt from "./toolbar-modes/ModeFramePpt.vue";
 import ModeFrameSsh from "./toolbar-modes/ModeFrameSsh.vue";
+import ModeFrameAiHubDevice from "./toolbar-modes/ModeFrameAiHubDevice.vue";
 // Internal-only sub-toolbars (MB Pro / GoMaster). Referenced lazily and ONLY
 // on the internal edition so the external open-source build tree-shakes the
 // dynamic import() away — the modules are physically absent from that bundle
@@ -101,11 +101,15 @@ const ModeFrameGomaster = IS_INTERNAL
   ? defineAsyncComponent(() => import("@/components/chat/toolbar-modes/ModeFrameGomaster.vue"))
   : null;
 import ComposerModeButtons from "./composer/ComposerModeButtons.vue";
+import ComposerExtensionMenu from "./composer/ComposerExtensionMenu.vue";
+import { clearExtensionMode } from "@/composables/useExtensionModes";
 import ActiveRunsButton from "./composer/ActiveRunsButton.vue";
 import ComposerPendingImages from "./composer/ComposerPendingImages.vue";
 import ComposerLightbox from "./composer/ComposerLightbox.vue";
 import DiscussionPanel from "./DiscussionPanel.vue";
 import MentionAutocomplete from "./MentionAutocomplete.vue";
+import SlashCommandMenu from "./SlashCommandMenu.vue";
+import { useSlashCommandMenu } from "@/composables/chat/useSlashCommandMenu";
 import {
   discussionColorToken,
   type DiscussionParticipant,
@@ -142,7 +146,6 @@ const emit = defineEmits<{
 const {
   visibleToolbarModules,
   load: loadForgeConfig,
-  config: forgeConfig,
   ccEnabled,
   ocEnabled,
   workspaceModelRoot,
@@ -440,6 +443,14 @@ async function onBudgetContinue(): Promise<void> {
   onSubmit();
 }
 
+/** An extension action asked to send a prompt: send it as the user's next
+ *  message (same path as typing it; enqueued while the tab is streaming). */
+function sendExtensionPrompt(prompt: string): void {
+  text.value = prompt;
+  autoResize();
+  onSubmit();
+}
+
 /** Dialog "stop": leave the turn stopped; just close + refresh the badge. */
 function onBudgetStop(): void {
   budgetDecisionOpen.value = false;
@@ -571,7 +582,7 @@ function fmtTokens(n: number): string {
 // ─── Model selection — useComposerModelSelection (ARCH-1 split) ──────────────
 // Owns the status-dot colour, selected-model label, cloud auto-select,
 // persisted-preference restore, local-model auto-load, and the
-// streaming→idle `noteInferred` + ctx refresh. See the composable for the
+// streaming→idle ctx refresh. See the composable for the
 // V1 parity notes (useModels.js).
 const {
   hasModels,
@@ -585,7 +596,6 @@ const {
   modelDropdownOpen,
   claudeCode,
   openCode,
-  forgeConfig,
   refreshCtx,
 });
 
@@ -700,6 +710,13 @@ function onJumpToMessage(messageId: string): void {
   emit("jump-to-message", messageId);
 }
 
+// ─── Local-model detection (gates unsupported image formats) ────────────────
+// Reuses `useComposerModelSelection`'s `currentModelIsCloud` (V1 parity
+// `app.js:531-538`), which already resolves the active tab's `modelId`
+// against the fetched local-model catalogue — no need for a separate
+// `local::`-prefix check.
+const isLocalModelActive = computed<boolean>(() => !currentModelIsCloud.value);
+
 // ─── Image attachments (H3) — usePendingImages (F1① cohesion split) ──────────
 // The pending-image queue + its file-picker / paste / external-intake /
 // upload lifecycle live in `composables/chat/usePendingImages.ts`. The
@@ -713,7 +730,7 @@ const {
   removePendingImage,
   handlePaste,
   uploadPendingImages,
-} = usePendingImages(text, fileInputRef);
+} = usePendingImages(text, fileInputRef, isLocalModelActive);
 
 // Image lightbox for the pending-image thumbnails (V1 index.html:1446
 // `@click="lightboxSrc = img.dataUrl"`). Shared logic with `ChatMessageList`
@@ -789,6 +806,59 @@ const mentionRoster = computed<MentionCandidate[]>(() => {
   return roster;
 });
 const mention = useMentionAutocomplete(mentionRoster);
+
+// `/` hint popover: lists commands, narrows as the user types, then lists the subcommands. A hint
+// only; the text is run by useChatCommands as always. Closed while the @mention popover is open.
+const slash = useSlashCommandMenu();
+const slashOpen = computed(() => slash.open.value && !mention.open.value);
+const slashItems = computed(() => slash.items.value);
+const slashActiveIndex = computed(() => slash.activeIndex.value);
+const slashHeading = computed(() =>
+  text.value.slice(1).includes(" ") ? t("help.menuSubcommands") : t("help.menuCommands"),
+);
+
+function refreshSlash(): void {
+  const ta = textareaEl.value;
+  slash.update(text.value, ta?.selectionStart ?? text.value.length);
+}
+// Also follows changes the user did not type (cleared after send, history recall, a prompt set by
+// an extension), so the popover never stays open over a text that is gone.
+watch(text, refreshSlash);
+
+/** Apply the highlighted row to the textarea, then show what comes next (its subcommands). */
+function acceptSlash(): void {
+  const result = slash.accept();
+  if (result === null) return;
+  text.value = result.text;
+  void nextTick(() => {
+    const el = textareaEl.value;
+    if (el !== null) {
+      el.focus();
+      el.setSelectionRange(result.caret, result.caret);
+    }
+    refreshSlash();
+    autoResize();
+  });
+}
+
+function onSlashPick(idx: number): void {
+  slash.setActive(idx);
+  acceptSlash();
+}
+
+/**
+ * Keyboard wedge for the `/` popover. Arrows move, Tab accepts, Esc closes. Enter accepts too,
+ * EXCEPT when the line already is the complete highlighted command (`/help`): then it falls through
+ * and sends. Never acts during IME composition, and leaves Shift/Ctrl/Meta+Enter alone.
+ */
+function onSlashKeydown(ev: KeyboardEvent): boolean {
+  if (mention.open.value) return false; // the @mention popover has the keys
+  const action = slash.onKey(ev); // the rules are in useSlashCommandMenu (and tested there)
+  if (action === null) return false;
+  ev.preventDefault();
+  if (action === "accept") acceptSlash();
+  return true;
+}
 
 /** Inspect the textarea's current value + caret. Called from `@input`. */
 function refreshMention(): void {
@@ -880,6 +950,7 @@ function onMentionPick(idx: number): void {
  */
 function onComposerKeydown(ev: KeyboardEvent): void {
   if (onMentionKeydown(ev)) return;
+  if (onSlashKeydown(ev)) return;
   if (onRecallKeydown(ev)) return;
   onKeydown(ev);
 }
@@ -962,6 +1033,7 @@ function applyRecalled(value: string, caretHint: "start" | "end"): void {
 /** Composite input handler: refresh mention scan, then auto-resize. */
 function onComposerInput(): void {
   refreshMention();
+  refreshSlash();
   autoResize();
 }
 
@@ -1118,10 +1190,6 @@ watch(
   { immediate: true },
 );
 
-// Enabled-skills count for the `⚡ N skills active` indicator (V1 parity).
-// Shared store so the composer and the sidebar Skills badge agree.
-const skillsStore = useSkillsStore();
-const enabledSkillsCount = computed(() => skillsStore.enabledSkillsCount);
 
 // ─── Session working directory (V2 enhancement) ─────────────────────────────
 // Every conversation may set an optional `meta.workspace` override via the
@@ -1256,23 +1324,25 @@ onBeforeUnmount(() => {
 function setToolModeFromKey(modeStr: string): void {
   const tab = store.activeTab;
   if (tab === null) return;
-  const known: ReadonlySet<string> = new Set([
-    "model-build",
-    "model-hub",
-    "app-builder",
-    "code",
-    "translate",
-    "ppt",
-    "pro",
-    "gomaster",
-  ]);
-  if (known.has(modeStr)) {
+  const known: Record<string, true> = {
+    "model-build": true,
+    "model-hub": true,
+    "app-builder": true,
+    code: true,
+    translate: true,
+    ppt: true,
+    pro: true,
+    gomaster: true,
+    "aihub-device": true,
+  };
+  if (known[modeStr] === true) {
     setToolMode(modeStr as ToolModeKey);
     return;
   }
   // Unknown future mode: mirror only to the global UI store.
   const next = ui.activeToolMode === modeStr ? null : (modeStr as ToolMode);
   ui.setActiveToolMode(next);
+  if (next !== null) clearExtensionMode(tab.id); // built-in and extension modes are exclusive
 }
 
 function exitMode(): void {
@@ -1497,21 +1567,6 @@ const {
         </div>
       </div>
 
-      <!-- Enabled skills indicator (V1 index.html:1185-1189). Icon-only pill:
-           ⚡ N (count only; the full "N skills active" phrasing lives in the
-           title tooltip on hover — mirrors the concise inline style of the
-           ctx-badge % chip). The i18n key `chat.skillsActive` is unchanged
-           (retained as the tooltip source). Shown only when N > 0. -->
-      <div
-        v-if="enabledSkillsCount > 0"
-        class="rit-skills-active"
-        data-testid="skills-active-indicator"
-        :title="t('chat.skillsActive', { n: enabledSkillsCount })"
-        :aria-label="t('chat.skillsActive', { n: enabledSkillsCount })"
-      >
-        <span aria-hidden="true">⚡</span>
-        <span>{{ enabledSkillsCount }}</span>
-      </div>
 
       <!-- Claude Code pill (T2.7-B) — V1 parity (index.html:1191-1209).
            Settings gate: hidden when forge_config.ai_coding.cc.enabled
@@ -1940,9 +1995,19 @@ const {
             @input="onComposerInput"
             @compositionend="autoResize"
             @paste="handlePaste"
-            @blur="mention.close()"
-            @click="refreshMention"
+            @blur="mention.close(); slash.close()"
+            @click="refreshMention(); refreshSlash()"
+            @keyup.left="refreshSlash"
+            @keyup.right="refreshSlash"
           ></textarea>
+          <SlashCommandMenu
+            :open="slashOpen"
+            :items="slashItems"
+            :active-index="slashActiveIndex"
+            :heading="slashHeading"
+            @pick="onSlashPick"
+            @hover="slash.setActive"
+          />
           <!-- @mention autocomplete popover (discussion mode only).
                Anchored to the textarea wrapper above so it sits directly
                above the textarea. Renders nothing when discussion mode is
@@ -1957,16 +2022,24 @@ const {
         </div>
 
         <div class="rit-toolbar">
-          <!-- Default toolbar (no active mode) — attach + data-driven mode
-               buttons (ARCH-1 split into ComposerModeButtons). -->
-          <ComposerModeButtons
+          <!-- One left-hand group: the default buttons and Extension entry
+               stay together. Selecting an extension replaces the default
+               buttons with its mode badge/actions, like a built-in mode. -->
+          <ComposerExtensionMenu
             v-if="effectiveMode === null"
-            :modules="visibleToolbarModules"
-            :effective-mode="effectiveMode"
-            @attach="openFilePicker"
-            @pick-mode="setToolModeFromKey"
-            @ssh="showSshPanel = true"
-          />
+            :tab-id="store.activeTab?.id ?? null"
+            :conversation-id="store.activeTab?.conversationId ?? null"
+            @send-prompt="sendExtensionPrompt"
+            @entered="exitMode"
+          >
+            <ComposerModeButtons
+              :modules="visibleToolbarModules"
+              :effective-mode="effectiveMode"
+              @attach="openFilePicker"
+              @pick-mode="setToolModeFromKey"
+              @ssh="showSshPanel = true"
+            />
+          </ComposerExtensionMenu>
 
           <!-- Active-mode sub-toolbars — only one renders at a time. -->
           <ModeFrameModelBuilder
@@ -2017,6 +2090,10 @@ const {
           <component
             :is="ModeFrameGomaster"
             v-else-if="ModeFrameGomaster && effectiveMode === 'gomaster'"
+            @exit="exitMode"
+          />
+          <ModeFrameAiHubDevice
+            v-else-if="effectiveMode === 'aihub-device'"
             @exit="exitMode"
           />
 
@@ -2673,17 +2750,6 @@ const {
   unicode-bidi: plaintext;
   text-align: left;
   font-variant-numeric: tabular-nums;
-}
-
-/* Enabled-skills indicator — V1 parity (index.html:1186 inline style:
-   flex row, 4px gap, small muted text). */
-.rit-skills-active {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  font-size: var(--text-sm, 0.8125rem);
-  color: var(--text-muted, #9aa0aa);
-  white-space: nowrap;
 }
 
 /* Sub-agent "allow question" toggle (收尾 ①). Inherits the icon-button

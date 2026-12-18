@@ -40,6 +40,7 @@ from .di import Container
 if TYPE_CHECKING:  # pragma: no cover
     from fastapi import FastAPI
 
+    from qai.app_builder.infrastructure import StickyWorkerHost
     from qai.platform.scheduling import BackgroundTaskManager
 
 _log = get_logger(__name__)
@@ -77,9 +78,21 @@ def make_lifespan(
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: "FastAPI") -> AsyncIterator[None]:
+        _log_cfg = container.settings.logging
         configure_logging(
-            level=container.settings.logging.level,  # type: ignore[arg-type]
-            fmt=_resolve_fmt(container.settings.logging.fmt),
+            level=_log_cfg.level,  # type: ignore[arg-type]
+            fmt=_resolve_fmt(_log_cfg.fmt),
+            # data/logs/backend.log: kept after the console window / desktop shell is closed.
+            file_path=(
+                container.data_paths.root / "logs" / "backend.log"
+                if _log_cfg.file_enabled
+                else None
+            ),
+            file_max_bytes=_log_cfg.file_max_mb * 1024 * 1024,
+            file_backup_count=_log_cfg.file_backup_count,
+            file_fmt=_log_cfg.file_fmt,  # type: ignore[arg-type]
+            # e.g. the aria2c progress poll (2 lines/s during a download)
+            mute_http_urls=_log_cfg.mute_http_urls,
         )
         _log.info(
             "lifespan.starting",
@@ -849,6 +862,63 @@ def make_lifespan(
                 exc_info=True,
             )
 
+        # qai-service model-roster sync — one GET /v1/models against the
+        # live broker, folding any real models it returns into the stored
+        # provider config alongside the route-1 pseudo-model (which always
+        # stays first / the default). Best-effort + non-blocking, same
+        # shape as the permission scan above: no JWT yet (fresh install /
+        # never logged in) degrades to a clean no-op, never raises, never
+        # delays "ready to serve".
+        try:
+            _sync_qai_models_uc = (
+                container.model_catalog.sync_qai_service_models_use_case
+            )
+
+            async def _run_qai_service_model_sync() -> None:
+                try:
+                    result = await _sync_qai_models_uc.execute()
+                    if result.added or result.removed:
+                        _log.info(
+                            "lifespan.qai_service_models_synced",
+                            added=result.added,
+                            removed=result.removed,
+                        )
+                except Exception:  # noqa: BLE001 — sync must never surface
+                    _log.warning(
+                        "lifespan.qai_service_models_sync_failed",
+                        exc_info=True,
+                    )
+
+            asyncio.create_task(
+                _run_qai_service_model_sync(),
+                name="qai-service-model-sync",
+            )
+            _log.info("lifespan.qai_service_models_sync_spawned")
+        except Exception:  # noqa: BLE001 — spawn must never abort startup
+            _log.warning(
+                "lifespan.qai_service_models_sync_spawn_failed",
+                exc_info=True,
+            )
+
+        # Token counting backend warm-up (tiktoken / pure-Python BPE / len//2).
+        # On Windows ARM64 there is no tiktoken wheel, so exact counting needs the
+        # cl100k_base vocabulary in ``vendor/tiktoken``; fetch it once from OpenAI's
+        # official URL (SHA-256 verified) here, off the request path and in a worker
+        # thread, then log which backend is in effect. Failure just leaves the
+        # ``len//2`` estimate in place; it is retried on the next start.
+        try:
+            from qai.chat.application._token_estimate_helpers import (  # noqa: PLC0415
+                warm_token_backend,
+            )
+
+            async def _warm_token_backend() -> None:
+                backend = await asyncio.to_thread(warm_token_backend)
+                _log.info("lifespan.token_backend_ready", token_backend=backend)
+
+            asyncio.create_task(_warm_token_backend(), name="token-backend-warmup")
+        except Exception:  # noqa: BLE001 — spawn must never abort startup
+            _log.warning("lifespan.token_backend_warmup_spawn_failed", exc_info=True)
+
         try:
             # Write the runtime endpoint file (single source of truth for
             # "where is the API now") just before yielding control to
@@ -889,22 +959,22 @@ def make_lifespan(
                     "lifespan.runtime_endpoint_write_failed", exc_info=True
                 )
 
-            # Heartbeat — log a periodic "still alive" line every 30 s so
-            # operators can confirm the server is running without tailing
-            # the full request log. Best-effort: the task is cancelled on
-            # shutdown in the ``finally`` block below.
-            _heartbeat_task: asyncio.Task | None = None
+            # Event-loop stall monitor — silent while healthy. Logs a warning
+            # when the loop was blocked, and dumps every thread's stack to
+            # ``<data>/logs/stall_traceback.log`` if it stays blocked.
+            # Best-effort: cancelled on shutdown in the ``finally`` below.
+            _lag_task: asyncio.Task | None = None
             try:
-                _heartbeat_task = asyncio.create_task(
-                    _heartbeat_loop(
-                        host=container.settings.server.host,
-                        port=_runtime_port,
-                        interval=30,
+                _lag_task = asyncio.create_task(
+                    _loop_lag_monitor(
+                        dump_path=container.data_paths.root
+                        / "logs"
+                        / "stall_traceback.log",
                     ),
-                    name="lifespan-heartbeat",
+                    name="lifespan-loop-lag-monitor",
                 )
             except Exception:  # noqa: BLE001
-                _log.warning("lifespan.heartbeat_start_failed", exc_info=True)
+                _log.warning("lifespan.loop_lag_monitor_start_failed", exc_info=True)
 
             _log.info("lifespan.background_process_ready")
 
@@ -995,10 +1065,12 @@ def make_lifespan(
             yield None
         finally:
             _log.info("lifespan.shutting_down")
-            if _heartbeat_task is not None and not _heartbeat_task.done():
-                _heartbeat_task.cancel()
+            # Stop the stall monitor first: the teardown below may block
+            # synchronously for a while and must not be reported as a stall.
+            if _lag_task is not None and not _lag_task.done():
+                _lag_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
-                    await _heartbeat_task
+                    await _lag_task
             # Remove the runtime endpoint file as the very first
             # teardown step so any consumer polling for it sees the
             # "server is going down" signal as early as possible
@@ -1181,6 +1253,23 @@ def make_lifespan(
                         "lifespan.conversation_write_queue_close_failed",
                         exc_info=True,
                     )
+            # User extensions -- unregister their tools and run their
+            # ``on_unload`` callbacks (close connections, flush files).
+            # Synchronous extension code, so off the event loop. Best-effort.
+            # Bounded: a reload still running holds the lock for up to 5s, and a
+            # hanging ``on_unload`` callback is abandoned after 10s overall.
+            _extensions = getattr(container, "user_extensions", None)
+            if _extensions is not None:
+                try:
+                    _done = await asyncio.wait_for(
+                        asyncio.to_thread(_extensions.unload_all, timeout=5.0), timeout=10.0
+                    )
+                    if _done:
+                        _log.info("lifespan.user_extensions_unloaded")
+                    else:
+                        _log.warning("lifespan.user_extensions_unload_skipped_busy")
+                except Exception:  # noqa: BLE001 - incl. TimeoutError
+                    _log.warning("lifespan.user_extensions_unload_failed", exc_info=True)
             # MCP integration — close all MCP server sessions / drop registered
             # MCP tool handlers so a re-wire does not double-register (mirrors
             # the broadcaster aclose above). Best-effort; never blocks teardown.
@@ -1221,6 +1310,15 @@ def make_lifespan(
                     _log.warning(
                         "lifespan.browser_manager_close_failed", exc_info=True
                     )
+            # Model-conversion environment installer: kill its child process tree
+            # (a multi-GB download must not outlive the server). Best-effort.
+            _builder_env = getattr(container, "builder_env_service", None)
+            if _builder_env is not None and hasattr(_builder_env, "aclose"):
+                try:
+                    await _builder_env.aclose()
+                    _log.info("lifespan.builder_env_closed")
+                except Exception:  # noqa: BLE001
+                    _log.warning("lifespan.builder_env_close_failed", exc_info=True)
             # 9-L4 — cancel App Builder background tasks (the voice-input
             # warm-up spawned at startup + any in-flight benchmark drives)
             # so fire-and-forget coroutines are not orphaned on shutdown.
@@ -1987,6 +2085,12 @@ async def _connect_mcp_servers(container: Container) -> None:
                 raise
             except Exception:  # noqa: BLE001
                 _log.warning("lifespan.mcp_servers_connect_failed", exc_info=True)
+            # User extensions' MCP servers: added AFTER the user's own ones, so a
+            # name clash always resolves in the user's favour and connect_all
+            # never connects a contributed server a second time.
+            _extensions = getattr(container, "user_extensions", None)
+            if _extensions is not None and hasattr(_extensions, "sync_runtime"):
+                await _extensions.sync_runtime()
 
         task = asyncio.create_task(_bg_connect(), name="lifespan-mcp-connect")
         # Stash on the registry so shutdown can cancel an in-flight connect.
@@ -2103,6 +2207,113 @@ def _resolve_native_guard_trust_token(container: Container) -> str | None:
         return None
 
 
+async def _build_sticky_worker_host(container: Container) -> "StickyWorkerHost":
+    """Build the persistent sticky-worker spec and spawn a fresh host.
+
+    Raises on any failure (missing app_builder context, missing
+    repo_root, interpreter resolution, or the spawn/handshake itself) —
+    this is the shared "do the real work" body for two different
+    failure policies:
+
+    * :func:`_spawn_sticky_worker` (boot-time) wraps this in a
+      try/except for graceful degradation (a bad SDK must never abort
+      application startup).
+    * ``_build_sticky_worker_lifecycle``'s ``spawn_host`` closure (QAIRT
+      SDK hot-switch) calls this UNWRAPPED, so a spawn failure after a
+      switch propagates as the transaction's rollback trigger instead of
+      silently leaving no worker running.
+    """
+    from qai.app_builder.infrastructure import (
+        StickyWorkerHost,
+        build_persistent_bootstrap_spec,
+    )
+    from qai.app_builder.infrastructure.app_manifest import (
+        select_runner_interpreter,
+    )
+
+    if not hasattr(container, "app_builder"):
+        raise RuntimeError("app_builder context is not built")
+    repo_root = getattr(container, "repo_root", None)
+    if repo_root is None:
+        raise RuntimeError("container.repo_root is not set")
+
+    # Resolve the same ARM64 venv interpreter + QAIRT SDK extras the
+    # one-shot Pack runner uses (so the resident worker loads the QNN
+    # runtime DLLs identically). ``select_runner_interpreter`` returns
+    # a ``SysExecutableResolver`` when no ``qairt_env.json`` is present
+    # (dev / non-NPU) — the spawn still works against sys.executable,
+    # and a non-NPU runner simply fails to load the model later
+    # (surfaced as a normal error, fallback handles it).
+    interpreter = select_runner_interpreter(
+        qairt_env_file=getattr(container, "qairt_env_file", None),
+        repo_root=repo_root,
+    )
+    python_exe = interpreter.resolve()
+
+    # Merge the QAIRT SDK env + PATH extras the same way the one-shot
+    # resolver's ``_materialise_env`` does, so the worker subprocess
+    # finds ``QAIRT_ROOT`` / the QNN DLLs on ``PATH``.
+    import os as _os
+
+    base_env = dict(_os.environ)
+    extra_env_fn = getattr(interpreter, "extra_env", None)
+    if callable(extra_env_fn):
+        for _k, _v in extra_env_fn().items():
+            base_env[str(_k)] = str(_v)
+    path_segments_fn = getattr(interpreter, "path_segments", None)
+    if callable(path_segments_fn):
+        segments = path_segments_fn()
+        if segments:
+            prefix = _os.pathsep.join(str(s) for s in segments)
+            existing = base_env.get("PATH", "")
+            base_env["PATH"] = (
+                prefix + (_os.pathsep + existing if existing else "")
+            )
+
+    # 缺口 10: inject the live global proxy at spawn time so the resident
+    # sticky-worker's first model download (``load_model`` ->
+    # ``_ensure_weights_downloaded``) routes through the proxy. The sticky
+    # worker is long-lived; a proxy change applied at runtime takes effect
+    # on next restart (V1 parity — service-level proxy). One-shot spawns
+    # read the live proxy at each spawn via the command_resolver.
+    try:
+        from ._global_proxy import build_global_proxy_provider as _bgp
+
+        _proxy_url = _bgp(container)()
+        if _proxy_url:
+            for _pkey in (
+                "HTTPS_PROXY", "https_proxy",
+                "HTTP_PROXY", "http_proxy",
+                "ALL_PROXY", "all_proxy",
+            ):
+                base_env[_pkey] = _proxy_url
+    except Exception:  # noqa: BLE001 — proxy must never block spawn
+        _log.debug(
+            "lifespan.sticky_worker_proxy_injection_failed", exc_info=True
+        )
+
+    shared_dir = getattr(container, "app_builder_shared_dir", None)
+    if shared_dir is None:
+        candidate = Path(repo_root).joinpath(
+            "factory", "chat_features", "app-builder", "shared"
+        )
+        if candidate.is_dir():
+            shared_dir = candidate
+
+    spec = build_persistent_bootstrap_spec(
+        python_exe=Path(python_exe),
+        shared_dir=shared_dir,
+        base_env=base_env,
+        trust_token=_resolve_native_guard_trust_token(container),
+    )
+    host = StickyWorkerHost(
+        bootstrap=spec,
+        event_bus=getattr(container, "events", None),
+    )
+    await host.spawn()
+    return host
+
+
 async def _spawn_sticky_worker(container: Container) -> None:
     """Spawn the persistent App Builder sticky worker (PR-302 wiring).
 
@@ -2126,99 +2337,8 @@ async def _spawn_sticky_worker(container: Container) -> None:
     "will spawn lazily on first use" semantics, realised here as
     "fall back to one-shot per run".
     """
-    if not hasattr(container, "app_builder"):
-        return
     try:
-        from qai.app_builder.infrastructure import (
-            StickyWorkerHost,
-            build_persistent_bootstrap_spec,
-        )
-        from qai.app_builder.infrastructure.app_manifest import (
-            select_runner_interpreter,
-        )
-    except Exception:  # noqa: BLE001 — import guard for non-app_builder builds
-        _log.warning("lifespan.sticky_worker_import_failed", exc_info=True)
-        return
-
-    try:
-        repo_root = getattr(container, "repo_root", None)
-        if repo_root is None:
-            return
-
-        # Resolve the same ARM64 venv interpreter + QAIRT SDK extras the
-        # one-shot Pack runner uses (so the resident worker loads the QNN
-        # runtime DLLs identically). ``select_runner_interpreter`` returns
-        # a ``SysExecutableResolver`` when no ``qairt_env.json`` is present
-        # (dev / non-NPU) — the spawn still works against sys.executable,
-        # and a non-NPU runner simply fails to load the model later
-        # (surfaced as a normal error, fallback handles it).
-        interpreter = select_runner_interpreter(
-            qairt_env_file=getattr(container, "qairt_env_file", None),
-            repo_root=repo_root,
-        )
-        python_exe = interpreter.resolve()
-
-        # Merge the QAIRT SDK env + PATH extras the same way the one-shot
-        # resolver's ``_materialise_env`` does, so the worker subprocess
-        # finds ``QAIRT_ROOT`` / the QNN DLLs on ``PATH``.
-        import os as _os
-
-        base_env = dict(_os.environ)
-        extra_env_fn = getattr(interpreter, "extra_env", None)
-        if callable(extra_env_fn):
-            for _k, _v in extra_env_fn().items():
-                base_env[str(_k)] = str(_v)
-        path_segments_fn = getattr(interpreter, "path_segments", None)
-        if callable(path_segments_fn):
-            segments = path_segments_fn()
-            if segments:
-                prefix = _os.pathsep.join(str(s) for s in segments)
-                existing = base_env.get("PATH", "")
-                base_env["PATH"] = (
-                    prefix + (_os.pathsep + existing if existing else "")
-                )
-
-        # 缺口 10: inject the live global proxy at spawn time so the resident
-        # sticky-worker's first model download (``load_model`` ->
-        # ``_ensure_weights_downloaded``) routes through the proxy. The sticky
-        # worker is long-lived; a proxy change applied at runtime takes effect
-        # on next restart (V1 parity — service-level proxy). One-shot spawns
-        # read the live proxy at each spawn via the command_resolver.
-        try:
-            from ._global_proxy import build_global_proxy_provider as _bgp
-
-            _proxy_url = _bgp(container)()
-            if _proxy_url:
-                for _pkey in (
-                    "HTTPS_PROXY", "https_proxy",
-                    "HTTP_PROXY", "http_proxy",
-                    "ALL_PROXY", "all_proxy",
-                ):
-                    base_env[_pkey] = _proxy_url
-        except Exception:  # noqa: BLE001 — proxy must never block spawn
-            _log.debug(
-                "lifespan.sticky_worker_proxy_injection_failed", exc_info=True
-            )
-
-        shared_dir = getattr(container, "app_builder_shared_dir", None)
-        if shared_dir is None:
-            candidate = Path(repo_root).joinpath(
-                "factory", "chat_features", "app-builder", "shared"
-            )
-            if candidate.is_dir():
-                shared_dir = candidate
-
-        spec = build_persistent_bootstrap_spec(
-            python_exe=Path(python_exe),
-            shared_dir=shared_dir,
-            base_env=base_env,
-            trust_token=_resolve_native_guard_trust_token(container),
-        )
-        host = StickyWorkerHost(
-            bootstrap=spec,
-            event_bus=getattr(container, "events", None),
-        )
-        await host.spawn()
+        host = await _build_sticky_worker_host(container)
         container.sticky_worker_host = host  # type: ignore[attr-defined]
         _log.info("lifespan.sticky_worker_spawned", state=host.state)
     except Exception:  # noqa: BLE001 — spawn failure must never abort startup
@@ -2227,6 +2347,7 @@ async def _spawn_sticky_worker(container: Container) -> None:
             "(runs fall back to one-shot)",
             exc_info=True,
         )
+
 
 
 #: H-1 — strong refs to fire-and-forget channel auto-start tasks so the
@@ -2537,8 +2658,15 @@ def _spawn_voice_warmup(container: Container) -> None:
     no-op (``skipped``). The heavy ``qai_appbuilder`` / NPU import happens
     in the worker subprocess, so a host without the SDK / NPU degrades
     gracefully (no crash, no eager import here).
+
+    Disabled by ``settings.app_builder.voice_warmup_enabled = False``: the
+    warm-load may download the model weights, which hermetic runs (e2e)
+    must not do.
     """
     try:
+        if not container.settings.app_builder.voice_warmup_enabled:
+            _log.info("lifespan.voice_warmup_disabled_by_setting")
+            return
         _ab = getattr(container, "app_builder", None)
         _preload_uc = (
             getattr(_ab, "preload_voice_input_use_case", None) if _ab else None
@@ -2729,23 +2857,55 @@ def _install_connection_reset_suppressor() -> None:
 # ``DaemonManager`` / ``launcher_resolver``). Both have been removed.
 
 
-async def _heartbeat_loop(
+async def _loop_lag_monitor(
     *,
-    host: str,
-    port: int,
-    interval: int = 30,
+    dump_path: Path | None = None,
+    interval: float = 1.0,
+    warn_after: float = 10.0,
+    dump_after: float = 30.0,
 ) -> None:
-    """Emit a structured heartbeat log line every *interval* seconds.
+    """Detect a blocked event loop; silent while the loop is healthy.
 
-    Runs as a background ``asyncio.Task`` for the full lifetime of the
-    server process.  Cancelled cleanly by the lifespan ``finally`` block
-    on shutdown so no ``CancelledError`` leaks to the event loop.
+    Sleeps *interval* seconds and compares the real elapsed time: the excess
+    is how long the loop was blocked (by synchronous code). When it reaches
+    *warn_after* a ``lifespan.event_loop_blocked`` warning is logged once the
+    loop recovers.
+
+    Each wake-up also re-arms ``faulthandler.dump_traceback_later``. If the
+    loop stays blocked for *dump_after* seconds nobody re-arms it and the
+    C-level timer writes every thread's stack to *dump_path*, which also works
+    for a permanent hang (this coroutine could not log then).
+
+    Cancelled by the lifespan ``finally`` block; the pending dump is cancelled
+    with it so shutdown work is never reported as a stall.
     """
-    while True:
-        await asyncio.sleep(interval)
-        _log.info(
-            "lifespan.heartbeat",
-            host=host,
-            port=port,
-            interval_seconds=interval,
-        )
+    import faulthandler
+
+    dump_file = None
+    if dump_path is not None:
+        try:
+            dump_path.parent.mkdir(parents=True, exist_ok=True)
+            dump_file = open(dump_path, "a", encoding="utf-8")  # noqa: SIM115
+        except OSError:
+            _log.warning("lifespan.stall_dump_file_unavailable", exc_info=True)
+    loop = asyncio.get_running_loop()
+    last = loop.time()
+    try:
+        while True:
+            if dump_file is not None:
+                faulthandler.dump_traceback_later(
+                    dump_after, repeat=False, file=dump_file
+                )
+            await asyncio.sleep(interval)
+            now = loop.time()
+            lag = now - last - interval
+            last = now
+            if lag >= warn_after:
+                _log.warning(
+                    "lifespan.event_loop_blocked", lag_seconds=round(lag, 1)
+                )
+    finally:
+        if dump_file is not None:
+            faulthandler.cancel_dump_traceback_later()
+            with contextlib.suppress(OSError):
+                dump_file.close()

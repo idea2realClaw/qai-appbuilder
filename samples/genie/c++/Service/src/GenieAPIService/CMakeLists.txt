@@ -11,17 +11,28 @@ include(platform.cmake)
 list(APPEND INCLUDE_PATH
         ${EXTERNAL_HEADER_PATH}
         ${CMAKE_CURRENT_SOURCE_DIR}/src/utils
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/watermark
 )
 
 list(APPEND SERVICE_SOURCES
         src/chat_request_handler/chat_request_handler.cpp
         src/chat_request_handler/prompt_optimizer.cpp
         src/chat_request_handler/message_pre_filter.cpp
+        src/chat_request_handler/content_condenser.cpp
         src/chat_request_handler/prompt_preparation_service.cpp
         src/chat_request_handler/summary_cache.cpp
         src/chat_request_handler/long_text_summarizer.cpp
+        src/chat_request_handler/task_memo_store.cpp
+        src/chat_request_handler/task_memo_builder.cpp
+        src/chat_request_handler/task_memo_doc_scan.cpp
+        src/chat_request_handler/tool_call_circuit_breaker_store.cpp
+        src/chat_request_handler/tool_call_repetition_store.cpp
         src/chat_history/chat_history.cpp
         src/model/model_manager.cpp
+        src/context/llama_speculative_config.cpp
+        src/context/llama_runtime_planner.cpp
+        src/context/degenerate_repeat_guard.cpp
+        src/context/think_budget_floor.cpp
         src/context/qnn/genie.cpp
         src/context/qnn/genie_interface.cpp
         src/context/qnn/phi4mm/phi4mm.cpp
@@ -34,7 +45,10 @@ list(APPEND SERVICE_SOURCES
         src/processor/harmony.cpp
         src/processor/general.cpp
         src/response/response_tools.cpp
+        src/response/tool_call_repair.cpp
         src/response/response_dispatcher.cpp
+        src/response/response_dispatcher_aux.cpp
+        src/response/repeat_gate.cpp
         ${CMAKE_SOURCE_DIR}/src/common/utils.cpp
         src/gateway/gateway/gateway.cpp
         src/gateway/gateway/gateway_routing.cpp
@@ -50,6 +64,7 @@ list(APPEND SERVICE_SOURCES
         src/gateway/routing/model_router.cpp
         src/gateway/cloud/cloud_model_client.cpp
         src/gateway/audit/audit_logger.cpp
+        src/watermark/watermark_provider_host.cpp
 )
 
 add_compile_options(
@@ -69,6 +84,7 @@ if (MSVC AND USE_GGUF)
     add_definitions(-DUSE_GGUF)
     list(APPEND SERVICE_SOURCES
             src/context/llama_cpp.cpp
+            src/context/llama_watermark_sampler.cpp
     )
 endif ()
 
@@ -178,6 +194,7 @@ add_custom_command(
         TARGET ${LIB_NAME} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory ${BUILD_PATH}/include
         COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/src/GenieAPILibrary.h ${BUILD_PATH}/include
+        COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/../common/watermark_provider_abi.h ${BUILD_PATH}/include
 )
 if (BUILD_AS_DLL)
     # 保证只构建 ${LIB_NAME}（不连带构建 ${CMAKE_PROJECT_NAME}）时，EXTERNAL_BIN 里的后端
@@ -199,8 +216,9 @@ if (MSVC)
             COMMAND ${CMAKE_COMMAND} -E copy_directory ${CONFIG_PATH} ${BUILD_PATH}/config
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${CMAKE_CURRENT_SOURCE_DIR}/../config/service_config.json
+                ${CMAKE_CURRENT_SOURCE_DIR}/../config/prompt_engineering.json
                 ${CMAKE_CURRENT_SOURCE_DIR}/../config/sensitive_keywords.json
-                ${BUILD_PATH}
+                ${BUILD_PATH}/config
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${CMAKE_CURRENT_SOURCE_DIR}/../../test/test_service.py
                 ${BUILD_PATH}
@@ -213,8 +231,9 @@ elseif (UNIX)
             COMMAND ${CMAKE_COMMAND} -E copy_directory ${CONFIG_PATH} ${BUILD_PATH}/config
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${CMAKE_CURRENT_SOURCE_DIR}/../config/service_config.json
+                ${CMAKE_CURRENT_SOURCE_DIR}/../config/prompt_engineering.json
                 ${CMAKE_CURRENT_SOURCE_DIR}/../config/sensitive_keywords.json
-                ${BUILD_PATH}
+                ${BUILD_PATH}/config
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${CMAKE_CURRENT_SOURCE_DIR}/../../test/test_service.py
                 ${BUILD_PATH}
@@ -230,8 +249,9 @@ if (BUILD_AS_DLL)
             COMMAND ${CMAKE_COMMAND} -E copy_directory ${CONFIG_PATH} ${BUILD_PATH}/config
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${CMAKE_CURRENT_SOURCE_DIR}/../config/service_config.json
+                ${CMAKE_CURRENT_SOURCE_DIR}/../config/prompt_engineering.json
                 ${CMAKE_CURRENT_SOURCE_DIR}/../config/sensitive_keywords.json
-                ${BUILD_PATH}
+                ${BUILD_PATH}/config
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${CMAKE_CURRENT_SOURCE_DIR}/../../test/test_service.py
                 ${BUILD_PATH}

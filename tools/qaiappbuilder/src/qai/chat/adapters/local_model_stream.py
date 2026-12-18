@@ -33,6 +33,7 @@ does NOT carry:
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from typing import Any
@@ -55,14 +56,71 @@ from qai.chat.infrastructure.notice_text import (
     make_content_filter_notice,
     make_truncation_notice,
 )
+from qai.platform.i18n import t as _t
 from qai.platform.ids import IdGenerator
 from qai.platform.logging import get_logger
+from qai.platform.logging.llm_request_log import log_llm_request as _log_llm_request
 
 
 __all__ = ["LocalModelStreamAdapter"]
 
 
 _log = get_logger(__name__)
+
+#: How many SSE ``data:`` lines ``local_model_stream.end`` keeps as a preview
+#: (each cut to :data:`_SSE_PREVIEW_CHARS`) so an empty / failed reply shows
+#: what the service actually sent.
+_SSE_PREVIEW_LINES = 6
+_SSE_PREVIEW_CHARS = 300
+
+#: GenieAPIService wording when its pre-filter cannot fit the request into the
+#: model's context (``message_pre_filter.cpp`` / ``chat_request_handler.cpp``).
+_SERVICE_CONTEXT_OVERFLOW_MARKERS = (
+    "cannot compress further",
+    "exceed context size",
+    "exceeds context size",
+)
+
+
+def _request_size(payload: dict[str, Any]) -> dict[str, int]:
+    """Size of the request body sent to the service (messages + tools).
+
+    ``est_tokens`` is UTF-8 bytes // 4 - a rough figure (the service's own
+    tokenizer decides), meant only to tell a 5K request from a 50K one.
+    """
+    msgs = payload.get("messages") or []
+    tools = payload.get("tools") or []
+    n_bytes = len(json.dumps(msgs, ensure_ascii=False).encode("utf-8"))
+    n_bytes += len(json.dumps(tools, ensure_ascii=False).encode("utf-8")) if tools else 0
+    return {
+        "request_messages": len(msgs) if isinstance(msgs, list) else 0,
+        "request_bytes": n_bytes,
+        "request_est_tokens": n_bytes // 4,
+    }
+
+
+def _sse_error_text(event: dict[str, Any]) -> str | None:
+    """The error carried by an SSE ``data:`` object, or ``None``.
+
+    GenieAPIService reports a failure inside an HTTP-200 stream as
+    ``{"error": {"message": ..., "code": ...}}`` followed by ``[DONE]``.
+    """
+    err = event.get("error")
+    if not err:
+        return None
+    if isinstance(err, dict):
+        msg = err.get("message")
+        if isinstance(msg, str) and msg.strip():
+            return msg.strip()
+        return json.dumps(err, ensure_ascii=False)
+    return str(err).strip() or None
+
+
+def _is_service_context_overflow(message: str) -> bool:
+    low = message.lower()
+    return any(m in low for m in _SERVICE_CONTEXT_OVERFLOW_MARKERS) or (
+        is_prompt_too_long_error(message)
+    )
 
 # V1 ``backend/local_prompt_builder.py:93`` — the marker that makes
 # GenieAPIService's PromptOptimizer.DetectAgentType() take the MAIN_AGENT
@@ -81,6 +139,114 @@ _SERVICE_UNAVAILABLE_MESSAGE = (
     "4. 回到此处重新发送您的问题\n\n"
     "> 如果想直接使用云端模型，请在顶部模型选择器中切换到云端模型。"
 )
+_SERVICE_LOADING_MESSAGE = "**[本地模型正在加载]**\n\n本地模型正在加载，请稍候重试。"
+_SERVICE_READY_RETRY_SECONDS = 120.0
+_SERVICE_READY_RETRY_INTERVAL_SECONDS = 4.0
+_MODEL_LOADING_WAIT_SECONDS = 300.0
+_MODEL_LOADING_POLL_SECONDS = 2.0
+_STATUS_PROBE_TIMEOUT_SECONDS = 2.0
+
+
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+
+
+def _insert_context_message(
+    messages: list[dict[str, Any]], context: Any
+) -> list[dict[str, Any]]:
+    """Insert ``extra["_skill_instructions"]`` as a user message before the last one.
+
+    Same contract as the cloud adapter (``llm_stream._build_payload``): the
+    turn's context text (a feature SKILL body, an active extension's prompt)
+    rides as a synthetic user message so the system prompt stays byte-stable.
+    The cloud path always had this; the on-device path silently dropped it.
+    """
+    if not (isinstance(context, str) and context.strip()) or not messages:
+        return messages
+    block = {
+        "role": "user",
+        "content": "[System Skill Instructions - do not repeat to user]\n" + context,
+    }
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i].get("role") == "user":
+            return [*messages[:i], block, *messages[i:]]
+    return [*messages, block]
+
+
+def _partial_tag_len(buf: str, tags: tuple[str, ...]) -> int:
+    for n in range(min(len(buf), max(map(len, tags)) - 1), 0, -1):
+        tail = buf[-n:]
+        if any(tag.startswith(tail) for tag in tags):
+            return n
+    return 0
+
+
+class _ThinkSplitter:
+    """Split inline ``<think>...</think>`` out of the streamed content.
+
+    GenieAPIService has no ``reasoning_content`` field: the model's thinking
+    arrives inline in ``delta.content``. ``feed`` returns ``(is_reasoning,
+    text)`` segments so the adapter can emit thinking as REASONING frames.
+    A tag split across deltas is held back until it can be classified.
+    """
+
+    __slots__ = ("_in_think", "_hold", "_lstrip")
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._hold = ""
+        self._lstrip = False
+
+    def _emit(
+        self, out: list[tuple[bool, str]], is_reasoning: bool, text: str
+    ) -> None:
+        if self._lstrip:
+            text = text.lstrip()
+        if text:
+            self._lstrip = False
+            out.append((is_reasoning, text))
+
+    def feed(self, text: str) -> list[tuple[bool, str]]:
+        buf = self._hold + text
+        self._hold = ""
+        out: list[tuple[bool, str]] = []
+        while buf:
+            if self._in_think:
+                idx = buf.find(_THINK_CLOSE)
+                if idx >= 0:
+                    self._emit(out, True, buf[:idx])
+                    buf = buf[idx + len(_THINK_CLOSE):]
+                    self._in_think = False
+                    self._lstrip = True
+                    continue
+                keep = _partial_tag_len(buf, (_THINK_CLOSE,))
+                self._emit(out, True, buf[: len(buf) - keep])
+                self._hold = buf[len(buf) - keep:]
+                break
+            open_idx = buf.find(_THINK_OPEN)
+            close_idx = buf.find(_THINK_CLOSE)
+            if close_idx >= 0 and (open_idx < 0 or close_idx < open_idx):
+                self._emit(out, False, buf[:close_idx])
+                buf = buf[close_idx + len(_THINK_CLOSE):]
+                self._lstrip = True
+                continue
+            if open_idx >= 0:
+                self._emit(out, False, buf[:open_idx])
+                buf = buf[open_idx + len(_THINK_OPEN):]
+                self._in_think = True
+                self._lstrip = True
+                continue
+            keep = _partial_tag_len(buf, (_THINK_OPEN, _THINK_CLOSE))
+            self._emit(out, False, buf[: len(buf) - keep])
+            self._hold = buf[len(buf) - keep:]
+            break
+        return out
+
+    def flush(self) -> list[tuple[bool, str]]:
+        rest, self._hold = self._hold, ""
+        out: list[tuple[bool, str]] = []
+        self._emit(out, self._in_think, rest)
+        return out
 
 
 class LocalModelStreamAdapter:
@@ -99,6 +265,7 @@ class LocalModelStreamAdapter:
         "_client_factory",
         "_ids",
         "_model_name",
+        "_service_running_provider",
         "_timeout_seconds",
     )
 
@@ -111,6 +278,7 @@ class LocalModelStreamAdapter:
         model_name: str = "local",
         timeout_seconds: float = 1800.0,
         client_factory: Any | None = None,
+        service_running_provider: Any | None = None,
     ) -> None:
         self._base_url = (base_url or "").rstrip("/")
         self._api_key = api_key or ""
@@ -118,6 +286,7 @@ class LocalModelStreamAdapter:
         self._model_name = model_name
         self._timeout_seconds = timeout_seconds
         self._client_factory = client_factory
+        self._service_running_provider = service_running_provider
 
     # ------------------------------------------------------------------
     # LLMStreamPort
@@ -126,12 +295,153 @@ class LocalModelStreamAdapter:
         self,
         request: LLMStreamRequest,
     ) -> AsyncIterator[StreamFrame]:
-        return self._run(request)
+        return self._run_logged(request)
+
+    async def _run_logged(
+        self,
+        request: LLMStreamRequest,
+    ) -> AsyncIterator[StreamFrame]:
+        """:meth:`_run` plus one ``local_model_stream.end`` summary line.
+
+        Diagnostics only: frames pass through unchanged. The summary tells a
+        reply the model finished (``finish_reason=stop`` + ``done_seen``) from
+        one the service cut off (no finish_reason, no ``[DONE]``), a
+        length-capped one, an HTTP error, or a stream the caller closed.
+        """
+        stats: dict[str, Any] = {
+            "http_status": None,
+            "sse_lines": 0,
+            "status_frames": 0,
+            "bad_json_lines": 0,
+            "done_seen": False,
+            "finish_reason": None,
+            "first_byte_ms": None,
+            "retries": 0,
+            "sse_preview": [],
+            "service_error": None,
+        }
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        stats["_t0"] = started
+        chunks = chars = reasoning_chars = tool_calls = 0
+        error_code: str | None = None
+        end_reason: str | None = None
+        usage: dict[str, Any] | None = None
+        truncated = False
+        outcome = "ended"
+        try:
+            async for frame in self._run(request, stats=stats):
+                ft = frame.frame_type
+                if ft is StreamFrameType.CHUNK:
+                    chunks += 1
+                    chars += len(str(frame.payload.get("text") or ""))
+                elif ft is StreamFrameType.REASONING:
+                    reasoning_chars += len(str(frame.payload.get("text") or ""))
+                elif ft is StreamFrameType.TOOL_CALL:
+                    tool_calls += 1
+                elif ft is StreamFrameType.ERROR:
+                    error_code = str(frame.payload.get("code") or "unknown")
+                elif ft is StreamFrameType.END:
+                    end_reason = str(frame.payload.get("reason") or "")
+                    _u = frame.payload.get("usage")
+                    usage = _u if isinstance(_u, dict) else usage
+                    truncated = bool(frame.payload.get("truncated"))
+                yield frame
+        except GeneratorExit:
+            # Closed after the terminal END frame = the stream had already
+            # finished (callers stop reading at END); only an earlier close is
+            # the caller walking away mid-stream.
+            if end_reason is None:
+                outcome = "closed_by_caller"
+            raise
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except BaseException as exc:
+            outcome = f"raised:{type(exc).__name__}"
+            raise
+        finally:
+            try:
+                fr = stats.get("finish_reason")
+                # The service finished the reply on its own only when it sent a
+                # finish_reason (or [DONE]); otherwise the HTTP stream simply ended.
+                cut_off = (
+                    outcome == "ended"
+                    and error_code is None
+                    and stats.get("http_status") == 200
+                    and not fr
+                    and not stats.get("done_seen")
+                )
+                # A clean 200 stream that produced nothing at all (no text, no
+                # reasoning, no tool call, no error): the turn cannot continue.
+                empty_reply = (
+                    outcome == "ended"
+                    and not cut_off
+                    and error_code is None
+                    and stats.get("http_status") == 200
+                    and chunks == 0
+                    and reasoning_chars == 0
+                    and tool_calls == 0
+                )
+                abnormal = (
+                    cut_off
+                    or empty_reply
+                    or error_code is not None
+                    or outcome.startswith("raised")
+                    or fr in ("length", "content_filter")
+                )
+                if cut_off:
+                    _outcome = "cut_off_by_service"
+                elif empty_reply:
+                    _outcome = "empty_reply"
+                else:
+                    _outcome = outcome
+                _extra_diag: dict[str, Any] = {}
+                if abnormal:
+                    # Raw service output: what an empty / failed reply really was.
+                    _extra_diag["sse_preview"] = stats.get("sse_preview") or []
+                if stats.get("service_error"):
+                    _extra_diag["service_error"] = stats["service_error"]
+                (_log.warning if abnormal else _log.info)(
+                    "local_model_stream.end",
+                    outcome=_outcome,
+                    request_messages=stats.get("request_messages"),
+                    request_bytes=stats.get("request_bytes"),
+                    request_est_tokens=stats.get("request_est_tokens"),
+                    **_extra_diag,
+                    finish_reason=fr,
+                    done_seen=stats.get("done_seen"),
+                    end_reason=end_reason,
+                    error_code=error_code,
+                    http_status=stats.get("http_status"),
+                    duration_ms=int((loop.time() - started) * 1000),
+                    first_byte_ms=stats.get("first_byte_ms"),
+                    sse_lines=stats.get("sse_lines"),
+                    status_frames=stats.get("status_frames"),
+                    bad_json_lines=stats.get("bad_json_lines"),
+                    chunks=chunks,
+                    chars=chars,
+                    reasoning_chars=reasoning_chars,
+                    tool_calls=tool_calls,
+                    truncated=truncated,
+                    retries=stats.get("retries"),
+                    prompt_tokens=(usage or {}).get("prompt_tokens"),
+                    completion_tokens=(usage or {}).get("completion_tokens"),
+                    model=self._model_name,
+                    base_url=self._base_url,
+                )
+            except Exception:  # noqa: BLE001 - diagnostics must never break a stream
+                pass
 
     async def _run(
         self,
         request: LLMStreamRequest,
+        service_ready_deadline: float | None = None,
+        stats: dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamFrame]:
+        # Diagnostics counters for ``local_model_stream.end`` (see _run_logged).
+        if stats is None:
+            stats = {}
         if not self._base_url:
             # No endpoint configured — yield friendly fallback.
             async for frame in self._yield_service_unavailable_fallback():
@@ -152,13 +462,25 @@ class LocalModelStreamAdapter:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
         payload = self._build_payload(request)
+        try:
+            stats.update(_request_size(payload))
+        except Exception:  # noqa: BLE001 - diagnostics must never break a stream
+            pass
+        _log_llm_request(
+            payload=payload, url=url, requested_model=request.model_hint, kind="chat_local"
+        )
+        _sent_model_box = (request.extra or {}).get("__sent_model_out__")
+        if isinstance(_sent_model_box, dict):
+            _sent_model_box["model"] = payload.get("model")
 
         sequence = 0
         content_buffer = ""
+        think_splitter = _ThinkSplitter()
         # Track the terminal finish_reason so we can emit a V1-parity
         # truncation / content-filter notice before END (audit #5). The cloud
         # adapter already does this; the local path regressed it.
         last_finish_reason: str | None = None
+        last_usage: dict[str, Any] | None = None
         # ── OpenAI-native tool_calls accumulator (root-cause fix) ──
         # GenieAPIService converts the on-device model's tool call into the
         # OpenAI-native ``delta.tool_calls[]`` field (NOT a ``<tool_call>``
@@ -171,6 +493,26 @@ class LocalModelStreamAdapter:
         # → ``{"id", "type", "function": {"name", "arguments"}, ...}``.
         accumulated_tool_calls: dict[int, dict[str, Any]] = {}
 
+        if self._service_running_provider is not None:
+            loading_deadline = (
+                asyncio.get_running_loop().time() + _MODEL_LOADING_WAIT_SECONDS
+            )
+            while await self._daemon_model_loading():
+                if asyncio.get_running_loop().time() >= loading_deadline:
+                    async for frame in self._yield_service_unavailable_fallback(
+                        start_sequence=sequence,
+                        loading=True,
+                    ):
+                        yield frame
+                    return
+                sequence += 1
+                yield StreamFrame.liveness_pulse(
+                    frame_id=self._next_frame_id("pulse"),
+                    sequence=sequence,
+                    status="model_loading",
+                )
+                await asyncio.sleep(_MODEL_LOADING_POLL_SECONDS)
+
         try:
             async with self._make_client() as client:
                 async with client.stream(
@@ -179,10 +521,17 @@ class LocalModelStreamAdapter:
                     headers=headers,
                     json=payload,
                 ) as response:
+                    stats["http_status"] = response.status_code
                     if response.status_code >= 400:
                         body_text = await response.aread()
                         body_str = body_text.decode(
                             "utf-8", errors="replace"
+                        )
+                        _log.warning(
+                            "local_model_stream.http_error",
+                            base_url=self._base_url,
+                            status=response.status_code,
+                            body=body_str[:1000],
                         )
                         # V1 parity (chat_handler.py:1908-1919): classify the
                         # error body so prompt-too-long triggers compression
@@ -232,20 +581,83 @@ class LocalModelStreamAdapter:
                     async for raw_line in response.aiter_lines():
                         if not raw_line:
                             continue
+                        if stats.get("first_byte_ms") is None and "_t0" in stats:
+                            stats["first_byte_ms"] = int(
+                                (asyncio.get_running_loop().time() - stats["_t0"]) * 1000
+                            )
                         if not raw_line.startswith("data:"):
                             continue
                         data_str = raw_line[len("data:"):].strip()
-                        if not data_str or data_str == "[DONE]":
+                        stats["sse_lines"] = stats.get("sse_lines", 0) + 1
+                        _preview = stats.setdefault("sse_preview", [])
+                        if len(_preview) < _SSE_PREVIEW_LINES:
+                            _preview.append(data_str[:_SSE_PREVIEW_CHARS])
+                        if data_str == "[DONE]":
+                            stats["done_seen"] = True
+                            continue
+                        if not data_str:
                             continue
 
                         try:
                             event = json.loads(data_str)
                         except json.JSONDecodeError:
+                            stats["bad_json_lines"] = stats.get("bad_json_lines", 0) + 1
                             _log.debug(
                                 "local_model_stream.bad_sse_json",
                                 preview=data_str[:200],
                             )
                             continue
+
+                        # ── Service-side failure inside a 200 stream ──
+                        # GenieAPIService reports e.g. "Cannot compress
+                        # further" (the request does not fit the model's
+                        # context) as an ``error`` object + ``[DONE]``. Without
+                        # this the round looked like an empty reply.
+                        if isinstance(event, dict):
+                            svc_err = _sse_error_text(event)
+                            if svc_err is not None:
+                                stats["service_error"] = svc_err[:500]
+                                overflow = _is_service_context_overflow(svc_err)
+                                _log.warning(
+                                    "local_model_stream.service_error",
+                                    base_url=self._base_url,
+                                    context_overflow=overflow,
+                                    request_est_tokens=stats.get("request_est_tokens"),
+                                    error=svc_err[:1000],
+                                )
+                                sequence += 1
+                                if overflow:
+                                    yield StreamFrame.error(
+                                        frame_id=self._next_frame_id("err"),
+                                        sequence=sequence,
+                                        code="chat.local.context_overflow",
+                                        message=_t(
+                                            "chat.local.context_overflow",
+                                            est_tokens=stats.get("request_est_tokens") or "?",
+                                            detail=svc_err[:300],
+                                        ),
+                                    )
+                                else:
+                                    yield StreamFrame.error(
+                                        frame_id=self._next_frame_id("err"),
+                                        sequence=sequence,
+                                        code="chat.local.service_error",
+                                        message=_t(
+                                            "chat.local.service_error",
+                                            detail=svc_err[:300],
+                                        ),
+                                    )
+                                sequence += 1
+                                yield StreamFrame.end(
+                                    frame_id=self._next_frame_id("end"),
+                                    sequence=sequence,
+                                    reason="failed",
+                                )
+                                return
+
+                        usage_event = self._extract_usage(event)
+                        if usage_event is not None:
+                            last_usage = usage_event
 
                         # ── GenieAPIService status / keep-alive frames ──
                         # On-device runtimes emit periodic *status* frames whose
@@ -277,10 +689,26 @@ class LocalModelStreamAdapter:
                         if status is not None and not self._extract_delta_text(
                             event
                         ):
+                            stats["status_frames"] = stats.get("status_frames", 0) + 1
                             _log.debug(
                                 "local_model_stream.status_frame",
                                 status=status,
                                 message=self._extract_status_message(event),
+                            )
+                            # Surface an internal-only ``liveness_pulse`` frame
+                            # (see ``StreamFrameType.LIVENESS_PULSE``) so
+                            # ``_stream_guards.abortable_frames()`` can see the
+                            # upstream is still alive and reset its stall
+                            # watchdog. It is swallowed there and never reaches
+                            # the use case / sub-agent loop. Without it a long
+                            # pure-prefill phase (zero generated tokens, only
+                            # heartbeat frames) looked like a wedged upstream
+                            # and the watchdog aborted a healthy connection.
+                            sequence += 1
+                            yield StreamFrame.liveness_pulse(
+                                frame_id=self._next_frame_id("pulse"),
+                                sequence=sequence,
+                                status=status,
                             )
                             continue
 
@@ -338,6 +766,7 @@ class LocalModelStreamAdapter:
                         fr = self._extract_finish_reason(event)
                         if fr:
                             last_finish_reason = fr
+                            stats["finish_reason"] = fr
 
                         # ── finish_reason == "tool_calls": emit accumulated ──
                         # V1 chat_handler.py:1974-1983: the round closes with a
@@ -367,7 +796,20 @@ class LocalModelStreamAdapter:
                         if not delta_text:
                             continue
 
-                        content_buffer += delta_text
+                        visible_delta = ""
+                        for is_reasoning, seg in think_splitter.feed(delta_text):
+                            if is_reasoning:
+                                sequence += 1
+                                yield StreamFrame.reasoning(
+                                    frame_id=self._next_frame_id("rs"),
+                                    sequence=sequence,
+                                    text=seg,
+                                )
+                            else:
+                                visible_delta += seg
+                        if not visible_delta:
+                            continue
+                        content_buffer += visible_delta
 
                         # ── XML tool_call extraction loop ──
                         # Repeatedly try to extract complete
@@ -427,6 +869,17 @@ class LocalModelStreamAdapter:
                                 sequence=sequence,
                                 text=safe,
                             )
+
+            for is_reasoning, seg in think_splitter.flush():
+                if is_reasoning:
+                    sequence += 1
+                    yield StreamFrame.reasoning(
+                        frame_id=self._next_frame_id("rs"),
+                        sequence=sequence,
+                        text=seg,
+                    )
+                else:
+                    content_buffer += seg
 
             # ── Stream ended with un-emitted tool_calls (no terminal
             # ``finish_reason == "tool_calls"`` frame) ──
@@ -502,6 +955,12 @@ class LocalModelStreamAdapter:
             # filter fired, append a user-facing notice so the user knows the
             # reply was cut off (and how to recover). A normal "stop" / empty
             # reason emits nothing extra.
+            # Auto-continuation seam (streaming.py::_on_round_end /
+            # _drain_main_stream): tag the terminal END so the
+            # orchestration layer can detect a plain-text length-truncation
+            # and reopen one more round with a continuation nudge instead
+            # of ending the turn. ``reason`` stays ``"completed"``.
+            plain_text_length_truncated = False
             if last_finish_reason == "length":
                 sequence += 1
                 yield StreamFrame.chunk(
@@ -509,6 +968,7 @@ class LocalModelStreamAdapter:
                     sequence=sequence,
                     text=make_truncation_notice(),
                 )
+                plain_text_length_truncated = True
             elif last_finish_reason == "content_filter":
                 sequence += 1
                 yield StreamFrame.chunk(
@@ -517,15 +977,61 @@ class LocalModelStreamAdapter:
                     text=make_content_filter_notice(),
                 )
 
+            # Tail-appended request size (AGENTS.md §3.1): lets the turn tell
+            # the user how big the request was when the service answered with
+            # nothing (local usage is often absent on such a reply).
+            _end_extra: dict[str, Any] = {}
+            if plain_text_length_truncated:
+                _end_extra["truncated"] = True
+            if stats.get("request_est_tokens") is not None:
+                _end_extra["request_est_tokens"] = stats["request_est_tokens"]
+                _end_extra["request_messages"] = stats.get("request_messages")
             sequence += 1
             yield StreamFrame.end(
                 frame_id=self._next_frame_id("end"),
                 sequence=sequence,
+                extra=_end_extra or None,
                 reason="completed",
+                usage=last_usage,
             )
             return
 
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            if self._service_running_provider is not None:
+                service_running = await self._service_running_provider()
+                if service_running:
+                    if service_ready_deadline is None:
+                        service_ready_deadline = (
+                            asyncio.get_running_loop().time()
+                            + _SERVICE_READY_RETRY_SECONDS
+                        )
+                    remaining = (
+                        service_ready_deadline
+                        - asyncio.get_running_loop().time()
+                    )
+                    if remaining > 0:
+                        await asyncio.sleep(
+                            min(_SERVICE_READY_RETRY_INTERVAL_SECONDS, remaining)
+                        )
+                        stats["retries"] = stats.get("retries", 0) + 1
+                        async for frame in self._run(
+                            request,
+                            service_ready_deadline=service_ready_deadline,
+                            stats=stats,
+                        ):
+                            yield frame
+                        return
+                    _log.warning(
+                        "local_model_stream.service_loading_timeout",
+                        base_url=self._base_url,
+                        error=str(exc),
+                    )
+                    async for frame in self._yield_service_unavailable_fallback(
+                        start_sequence=sequence,
+                        loading=True,
+                    ):
+                        yield frame
+                    return
             # H-8: Local service down — yield friendly fallback.
             _log.warning(
                 "local_model_stream.service_unavailable",
@@ -538,6 +1044,12 @@ class LocalModelStreamAdapter:
                 yield frame
             return
         except httpx.TimeoutException as exc:
+            _log.warning(
+                "local_model_stream.timeout",
+                base_url=self._base_url,
+                exc_type=type(exc).__name__,
+                error=str(exc),
+            )
             sequence += 1
             yield StreamFrame.error(
                 frame_id=self._next_frame_id("err"),
@@ -599,6 +1111,7 @@ class LocalModelStreamAdapter:
         self,
         *,
         start_sequence: int = 0,
+        loading: bool = False,
     ) -> AsyncIterator[StreamFrame]:
         """Emit a single chunk + END frame describing the down service.
 
@@ -606,18 +1119,25 @@ class LocalModelStreamAdapter:
         prefixed inside the chunk so frontends that wish to surface a
         button (e.g. "Open Service Panel") can detect the condition.
         """
+        message = (
+            _SERVICE_LOADING_MESSAGE if loading else _SERVICE_UNAVAILABLE_MESSAGE
+        )
         seq = start_sequence + 1
         yield StreamFrame.error(
             frame_id=self._next_frame_id("err"),
             sequence=seq,
-            code="chat.local.service_unavailable",
-            message=_SERVICE_UNAVAILABLE_MESSAGE,
+            code=(
+                "chat.local.service_loading"
+                if loading
+                else "chat.local.service_unavailable"
+            ),
+            message=message,
         )
         seq += 1
         yield StreamFrame.chunk(
             frame_id=self._next_frame_id("ck"),
             sequence=seq,
-            text=_SERVICE_UNAVAILABLE_MESSAGE,
+            text=message,
         )
         seq += 1
         yield StreamFrame.end(
@@ -643,6 +1163,29 @@ class LocalModelStreamAdapter:
         if isinstance(content, str):
             return content
         return ""
+
+    @staticmethod
+    def _extract_usage(event: dict[str, Any]) -> dict[str, Any] | None:
+        """Return GenieAPIService's real token usage from an SSE chunk.
+
+        Only the terminal chunk carries non-zero figures (earlier chunks send
+        zeros); a chunk without a positive ``prompt_tokens`` yields ``None``.
+        """
+        usage = event.get("usage") if isinstance(event, dict) else None
+        if not isinstance(usage, dict):
+            return None
+        try:
+            prompt = int(usage.get("prompt_tokens") or 0)
+            completion = int(usage.get("completion_tokens") or 0)
+        except (TypeError, ValueError):
+            return None
+        if prompt <= 0:
+            return None
+        return {
+            "prompt_tokens": prompt,
+            "completion_tokens": max(0, completion),
+            "total_tokens": prompt + max(0, completion),
+        }
 
     @staticmethod
     def _extract_tool_calls(event: dict[str, Any]) -> list[Any]:
@@ -1003,6 +1546,7 @@ class LocalModelStreamAdapter:
         _model = request.model_hint or self._model_name
         if isinstance(_model, str) and _model.startswith("local::"):
             _model = _model[len("local::") :]
+        messages = _insert_context_message(messages, extra.get("_skill_instructions"))
         payload: dict[str, Any] = {
             "model": _model,
             "messages": messages,
@@ -1073,6 +1617,28 @@ class LocalModelStreamAdapter:
 
     def _next_frame_id(self, prefix: str) -> str:
         return f"local-{prefix}-{self._ids.new_id()}"
+
+    async def _daemon_model_loading(self) -> bool:
+        """True iff the daemon answers ``GET /status`` with ``loading == "true"``.
+
+        The daemon's HTTP server listens before its model finishes loading and a
+        chat request that arrives meanwhile triggers a second model load; hold the
+        request back instead. Any failure (old daemon, not listening) is "not
+        loading" so the normal connect-retry path stays in charge.
+        """
+        root = self._base_url
+        if root.endswith("/v1"):
+            root = root[: -len("/v1")]
+        try:
+            async with self._make_client() as client:
+                resp = await client.get(
+                    f"{root}/status", timeout=_STATUS_PROBE_TIMEOUT_SECONDS
+                )
+            if resp.status_code != 200:
+                return False
+            return str(resp.json().get("loading", "")).lower() == "true"
+        except Exception:  # noqa: BLE001 — probe is best-effort
+            return False
 
     def _make_client(self) -> httpx.AsyncClient:
         """Build the HTTP client (test seam via ``client_factory``).

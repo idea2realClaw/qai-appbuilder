@@ -29,6 +29,7 @@ public:
     std::string model{"IBM-Granite-v3.1-8B"};
     std::string raw_file_;
     bool stream{false};
+    bool api_v2{false};
     std::string host{"127.0.0.1:8910"};
     std::string key_;
     std::string bench_;
@@ -39,7 +40,7 @@ public:
 private:
     static std::string ArgToString(const char *s)
     {
-        return std::string(s); // plain char* → std::string
+        return std::string(s);
     }
 
 #ifdef WIN32
@@ -76,6 +77,8 @@ void CLI::Init(int argc, CharT **argv)
         CharT *arg = argv[i];
         if (ArgToString(arg) == "--stream")
             cli_info.stream = true;
+        else if (ArgToString(arg) == "--v2")
+            cli_info.api_v2 = true;
         else if (ArgToString(arg) == "--prompt" && i + 1 < argc)
             cli_info.prompt = ArgToString(argv[++i]);
         else if (ArgToString(arg) == "--system" && i + 1 < argc)
@@ -95,13 +98,16 @@ void CLI::Init(int argc, CharT **argv)
         else if (ArgToString(arg) == "--bench")
             cli_info.bench_ = ArgToString(argv[++i]);
     }
-    SVR_URL = std::string{"http://"} + cli_info.host + "/v1/chat/completions";
+    SVR_URL = std::string{"http://"} + cli_info.host
+            + (cli_info.api_v2 ? "/v2/chat/completions" : "/v1/chat/completions");
     My_Log{} << "url path: " << SVR_URL << "\n";
 }
 
 std::string message;
 std::string response_chunk;
 bool stop_loop{false};
+bool reasoning_started{false};
+bool reasoning_ended{false};
 
 size_t write_callback_stream(char *ptr, size_t size, size_t nmemb, void *userdata)
 {
@@ -132,10 +138,33 @@ size_t write_callback_stream(char *ptr, size_t size, size_t nmemb, void *userdat
 
                 json j = json::parse(jsonStr);
                 if (j.contains("choices") && !j["choices"].empty() &&
+                    j["choices"][0].contains("status_message") &&
+                    j["choices"][0]["status_message"].is_string())
+                {
+                    My_Log{} << "[Status] " << j["choices"][0]["status_message"].get<std::string>() << "\n";
+                }
+                if (j.contains("choices") && !j["choices"].empty() &&
+                    j["choices"][0].contains("delta") &&
+                    j["choices"][0]["delta"].contains("reasoning_content") &&
+                    j["choices"][0]["delta"]["reasoning_content"].is_string())
+                {
+                    if (!reasoning_started)
+                    {
+                        reasoning_started = true;
+                        My_Log{}.original(true) << "\n[Thinking]\n";
+                    }
+                    My_Log{}.original(true) << j["choices"][0]["delta"]["reasoning_content"].get<std::string>();
+                }
+                if (j.contains("choices") && !j["choices"].empty() &&
                     j["choices"][0].contains("delta") &&
                     j["choices"][0]["delta"].contains("content"))
                 {
                     auto part = j["choices"][0]["delta"]["content"].get<std::string>();
+                    if (reasoning_started && !reasoning_ended && !part.empty())
+                    {
+                        reasoning_ended = true;
+                        My_Log{}.original(true) << "\n[Answer]\n";
+                    }
                     My_Log{}.original(true) << part;
                     response_chunk += part;
                     if (!cli_info.bench_.empty() && response_chunk.size() > 500)
@@ -178,11 +207,6 @@ std::string build_request_body(const std::string &model, const T1 &prompt, const
             {{"role", "system"}, {"content", system}},
             {{"role", "user"},   {"content", prompt}}
     };
-//    body["size"] = 4096;
-//    body["seed"] = 146;
-//    body["temp"] = 1.5;
-//    body["top_k"] = 13;
-//    body["top_p"] = 0.6;
 
     return body.dump(4);
 }
@@ -240,8 +264,14 @@ std::string Do(const std::string &body)
     {
         try
         {
-            full_response = json::parse(message).dump(4);
-            response_chunk = json::parse(message)["choices"][0]["message"]["content"].get<std::string>();
+            json response_json = json::parse(message);
+            full_response = response_json.dump(4);
+            const auto &msg = response_json["choices"][0]["message"];
+            if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string())
+            {
+                My_Log{} << "[Thinking]\n" << msg["reasoning_content"].get<std::string>() << "\n[Answer]\n";
+            }
+            response_chunk = msg["content"].get<std::string>();
             My_Log{} << response_chunk << "\n";
         }
         catch (std::exception &e)
@@ -280,18 +310,15 @@ std::string EncodeBinary(const std::string &path)
         return "";
     }
 
-    char *out_buf = new char[BASE64_ENCODE_OUT_SIZE(buf.size())];
-    int size = Base64Encode(buf.data(), buf.size(), out_buf);
+    std::vector<char> out_buf(BASE64_ENCODE_OUT_SIZE(buf.size()));
+    int size = Base64Encode(buf.data(), buf.size(), out_buf.data());
     if (size == 0)
     {
         My_Log{My_Log::Level::kError} << "encode to binrary failed\n";
-        delete[] out_buf;
         return "";
     }
 
-    std::string out(const_cast<const char *>(out_buf), size);
-    delete[] out_buf;
-    return out;
+    return std::string(out_buf.data(), size);
 }
 
 json BuildUserContentV1(const std::string &question, const std::string &img_path, const std::string &audio_path)
@@ -318,6 +345,15 @@ void BuildUserContentV2(json &j_system, json &j_user)
         img_item["image_url"] = json::object();
         img_item["image_url"]["url"] = "data:image/png;base64," + EncodeBinary(cli_info.picture_path_);
         j_user.push_back(img_item);
+    }
+
+    if (!cli_info.audio_path_.empty())
+    {
+        json audio_item;
+        audio_item["type"] = "input_audio";
+        audio_item["input_audio"] = json::object();
+        audio_item["input_audio"]["data"] = EncodeBinary(cli_info.audio_path_);
+        j_user.push_back(audio_item);
     }
 
     j_system = json::array();
@@ -420,14 +456,8 @@ MAIN
             }
         }
 
-
         BuildUserContentV2(j_system, j_user);
         req_body = build_request_body(cli_info.model, j_user, j_system, cli_info.stream);
-//        req_body = build_request_body(cli_info.model, BuildUserContentV1(cli_info.prompt,
-//                                                                         cli_info.picture_path_,
-//                                                                         cli_info.audio_path_),
-//                                      cli_info.system, cli_info.stream);
-//        std::string req_body = build_request_body(cli_info.model, cli_info.prompt, cli_info.system, cli_info.stream);
 
         ahead:
         Do(req_body);

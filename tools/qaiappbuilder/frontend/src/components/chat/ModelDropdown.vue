@@ -29,6 +29,7 @@ import { useI18n } from "vue-i18n";
 import { useRouter } from "vue-router";
 import { apiJson } from "@/api";
 import { useCloudModelPermissionsStore } from "@/stores/cloudModelPermissions";
+import { useServiceRuntimeStore } from "@/stores/serviceRuntime";
 import { useModelSelector, type ModelInfo } from "@/composables/useModelSelector";
 
 interface Props {
@@ -200,39 +201,42 @@ async function fetchQueryServices(): Promise<void> {
 // status endpoint already exposes the loaded model, and deriving the badge in
 // a small computed keeps this component the single owner of the LOCAL-group
 // presentation (vs. V1's app.js global ref soup).
-interface ServiceStatus {
-  running?: boolean;
-  model?: string | null;
-  [key: string]: unknown;
-}
-
-const serviceRunning = ref(false);
-const loadedModel = ref<string>("");
-
-async function fetchServiceStatus(): Promise<void> {
-  try {
-    const res = await apiJson<ServiceStatus>("GET", "/api/service/status");
-    serviceRunning.value = res.running === true;
-    loadedModel.value = (res.model ?? "") || "";
-  } catch {
-    serviceRunning.value = false;
-    loadedModel.value = "";
-  }
-}
+// The run state is read from the shared lifecycle store (same source as the
+// Service page and the composer status dot), so every surface agrees.
+const runtimeStore = useServiceRuntimeStore();
+const serviceLoading = computed(
+  () =>
+    runtimeStore.lifecycle === "loading" ||
+    runtimeStore.lifecycle === "starting",
+);
+const loadedModel = computed(() => runtimeStore.activeModel);
 
 /**
  * Whether a given local model is the one currently loaded/running in the
  * daemon (V1 `m.is_running`). Matches against both the model's id and its
  * display label since the daemon reports the loaded model by name.
  */
+function matchesLoadedModel(model: ModelInfo): boolean {
+  const loaded = loadedModel.value.toLowerCase();
+  if (loaded === "") return false;
+  // ``getModelId`` is ``local::<name>`` while the daemon reports the bare name.
+  const id = getModelId(model);
+  const bare = id.includes("::") ? id.slice(id.indexOf("::") + 2) : id;
+  return [id, bare, model.id, model.model_id, model.name].some(
+    (v) => typeof v === "string" && v.toLowerCase() === loaded,
+  );
+}
+
 function isLocalRunning(model: ModelInfo): boolean {
-  // Prefer the backend-authoritative ``is_running`` (V1 ``/api/models`` per
-  // entry, now tail-appended to ``/api/service/models``) when present.
-  if (typeof model.is_running === "boolean") return model.is_running;
-  // Fallback for older payloads: derive from the live service status.
-  if (!serviceRunning.value || loadedModel.value === "") return false;
-  const loaded = loadedModel.value;
-  return loaded === getModelId(model) || loaded === getModelLabel(model);
+  // Derived from the live shared status; the per-entry ``is_running`` in the
+  // cached model list can lag behind a start/stop done elsewhere.
+  const lc = runtimeStore.lifecycle;
+  if (lc !== "running" && lc !== "loading" && lc !== "starting") return false;
+  return matchesLoadedModel(model);
+}
+
+function isLocalLoading(model: ModelInfo): boolean {
+  return serviceLoading.value && isLocalRunning(model);
 }
 
 // ─── Search / filter ─────────────────────────────────────────────────────────
@@ -334,6 +338,60 @@ const filteredCloudByProvider = computed<Map<string, CloudEntry[]>>(() => {
   }
   return groups;
 });
+
+/**
+ * qai-service ships a growing roster of real models behind one pseudo-model
+ * entry point, "Route 1" (server-side smart routing, always listed first and
+ * the default). The group starts EXPANDED with every model; double-clicking
+ * the "QAI-SERVICE" group label collapses it to Route 1 alone, and again
+ * expands it. The label carries a "double-click to expand / collapse" hint
+ * for the current state. The choice is persisted across sessions.
+ *
+ * A new storage key on purpose: the previous one
+ * (`qai.chat.qaiServiceModelsRevealed`) recorded the old collapsed-by-default
+ * gesture, so it is ignored and everyone starts expanded once.
+ */
+const QAI_SERVICE_PROVIDER_KEY = "qai-service";
+const QAI_SERVICE_DEFAULT_MODEL_ID = "qai-service::route-1";
+const QAI_SERVICE_COLLAPSED_STORAGE_KEY = "qai.chat.qaiServiceModelsCollapsed";
+
+function readQaiServiceCollapsed(): boolean {
+  try {
+    return localStorage.getItem(QAI_SERVICE_COLLAPSED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+const qaiServiceCollapsed = ref(readQaiServiceCollapsed());
+
+function toggleQaiServiceCollapsed(): void {
+  qaiServiceCollapsed.value = !qaiServiceCollapsed.value;
+  try {
+    localStorage.setItem(
+      QAI_SERVICE_COLLAPSED_STORAGE_KEY,
+      qaiServiceCollapsed.value ? "1" : "0",
+    );
+  } catch {
+    // localStorage unavailable (privacy mode / SSR) — falls back to
+    // in-memory-only state for this session; does not block the feature.
+  }
+}
+
+/** Entries actually rendered for one provider group: the qai-service group
+ *  is clamped to just Route 1 while collapsed (see above); every other
+ *  provider's entries pass through unchanged. */
+function visibleEntriesFor(
+  providerKey: string,
+  entries: CloudEntry[],
+): CloudEntry[] {
+  if (providerKey !== QAI_SERVICE_PROVIDER_KEY || !qaiServiceCollapsed.value) {
+    return entries;
+  }
+  return entries.filter(
+    (entry) => entry.model_id === QAI_SERVICE_DEFAULT_MODEL_ID,
+  );
+}
 
 // ─── ctx_length formatter (matches V1 `formatCtx`) ───────────────────────────
 
@@ -444,11 +502,12 @@ onMounted(() => {
   void fetchCloudModels();
   void fetchCloudProviders();
   void fetchQueryServices();
-  void fetchServiceStatus();
+  runtimeStore.acquire();
 });
 
 onBeforeUnmount(() => {
   document.removeEventListener("keydown", onKeydown);
+  runtimeStore.release();
 });
 </script>
 
@@ -545,8 +604,8 @@ onBeforeUnmount(() => {
                  in the daemon; muted "Stopped" otherwise. -->
             <span
               class="model-item-status"
-              :class="{ 'model-item-status--running': isLocalRunning(m) }"
-            >{{ isLocalRunning(m) ? '● Running' : '○ Stopped' }}</span>
+              :class="{ 'model-item-status--running': isLocalRunning(m) && !isLocalLoading(m) }"
+            >{{ isLocalLoading(m) ? '◐ Loading…' : isLocalRunning(m) ? '● Running' : '○ Stopped' }}</span>
             <!-- V1 parity (index.html:1025) — `formatCtx(m.context_length)`
                  returns '' when the field is missing, so the v-if guard
                  keeps the badge hidden until the backend `/api/service/
@@ -641,7 +700,12 @@ onBeforeUnmount(() => {
           class="divider"
           aria-hidden="true"
         ></div>
-        <div class="model-group-label">
+        <div
+          class="model-group-label"
+          :class="{ 'model-group-label--toggle': providerKey === QAI_SERVICE_PROVIDER_KEY }"
+          :data-testid="providerKey === QAI_SERVICE_PROVIDER_KEY ? 'qai-service-group-label' : undefined"
+          @dblclick="providerKey === QAI_SERVICE_PROVIDER_KEY && toggleQaiServiceCollapsed()"
+        >
           <!-- V1 parity (index.html:991) — pinned providers get a 📌
                prefix. `cloudProviders` comes from
                /api/model-catalog/providers; absence of metadata or a
@@ -650,10 +714,14 @@ onBeforeUnmount(() => {
             v-if="cloudProviders[providerKey]?.pinned === true"
             class="cloud-pin"
             aria-hidden="true"
-          >📌</span>{{ providerKey.toUpperCase() }}
+          >📌</span>{{ providerKey.toUpperCase() }}<span
+            v-if="providerKey === QAI_SERVICE_PROVIDER_KEY"
+            class="model-group-hint"
+            data-testid="qai-service-group-hint"
+          >{{ t(qaiServiceCollapsed ? 'chat.modelDropdownDblClickExpand' : 'chat.modelDropdownDblClickCollapse') }}</span>
         </div>
         <div
-          v-for="entry in entries"
+          v-for="entry in visibleEntriesFor(providerKey, entries)"
           :key="`${entry.provider ?? ''}::${entry.model_id}`"
           class="model-item"
           :class="{ selected: isSelected(entry.model_id, entry.provider) }"
@@ -727,5 +795,23 @@ onBeforeUnmount(() => {
  */
 .cloud-pin {
   margin-right: var(--space-1);
+}
+
+/*
+ * The QAI-SERVICE label is a double-click toggle: no text selection on the
+ * double-click, a pointer cursor, and a quiet "double-click to expand /
+ * collapse" hint that keeps its own case (the label itself is uppercase).
+ */
+.model-group-label--toggle {
+  cursor: pointer;
+  user-select: none;
+}
+
+.model-group-hint {
+  margin-left: var(--space-2);
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: normal;
+  opacity: 0.75;
 }
 </style>

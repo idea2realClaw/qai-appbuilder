@@ -52,6 +52,7 @@ from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
+from qai.chat.application.ports import McpServerReadOnlyError
 from qai.chat.domain.mcp_server import McpServerConfig, McpTransport
 from qai.platform.config.settings import LOOPBACK_HOST, LOOPBACK_HOST_NAME
 
@@ -103,6 +104,9 @@ class McpServerConfigModel(BaseModel):
     url: str | None = Field(default=None, max_length=4096)
     headers: dict[str, str] = Field(default_factory=dict)
     timeout_s: float = Field(default=30.0, gt=0.0, le=600.0)
+    # Optional per-server cap on one tool result (chars); unset keeps any value
+    # already stored for this server (the UI has no field for it).
+    max_result_chars: int | None = Field(default=None, ge=0, le=2_000_000)
 
     def to_domain(self) -> McpServerConfig:
         return McpServerConfig(
@@ -115,6 +119,7 @@ class McpServerConfigModel(BaseModel):
             url=self.url,
             headers=dict(self.headers),
             timeout_s=self.timeout_s,
+            max_result_chars=self.max_result_chars,
         )
 
 
@@ -130,6 +135,7 @@ class McpServerStatusModel(BaseModel):
     url: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
     timeout_s: float = 30.0
+    max_result_chars: int | None = None
     connected: bool = False
     tool_count: int = 0
     tool_names: list[str] = Field(default_factory=list)
@@ -137,6 +143,10 @@ class McpServerStatusModel(BaseModel):
     prompt_count: int = 0
     enabled: bool = True
     error: str = ""
+    # "" = the user's own server; "extension:<name>" = provided by a user
+    # extension: read-only (no edit / delete), only enable / disable.
+    source: str = ""
+    read_only: bool = False
 
 
 class McpResourceModel(BaseModel):
@@ -793,17 +803,22 @@ def _status_to_model(
     prompt_count: int = 0,
 ) -> McpServerStatusModel:
     cfg = status_obj.config
+    source = getattr(status_obj, "source", "") or ""
+    # Contributed servers: their secret env values come from the extension's
+    # secret space and are never echoed (they cannot be edited here anyway).
+    secret_env = set(getattr(cfg, "secret_env_keys", ()) or ()) if source else set()
     return McpServerStatusModel(
         name=cfg.name,
         transport=cfg.transport.value,
         command=cfg.command,
         args=list(cfg.args),
-        env=dict(cfg.env),
+        env={k: ("__secret__" if k in secret_env else v) for k, v in cfg.env.items()},
         cwd=cfg.cwd,
         url=cfg.url,
         # Mask credential values — never echo a secret back to the client.
         headers={k: "__secret__" for k in cfg.headers},
         timeout_s=cfg.timeout_s,
+        max_result_chars=cfg.max_result_chars,
         connected=status_obj.connected,
         tool_count=status_obj.tool_count,
         tool_names=list(status_obj.tool_names),
@@ -811,6 +826,8 @@ def _status_to_model(
         prompt_count=prompt_count,
         enabled=getattr(cfg, "enabled", True),
         error=status_obj.error,
+        source=source,
+        read_only=bool(source),
     )
 
 
@@ -982,7 +999,10 @@ def build_router(*, container: "Container") -> APIRouter:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
             ) from exc
-        result = await _use_case().add_server(config)
+        try:
+            result = await _use_case().add_server(config)
+        except McpServerReadOnlyError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         rc, pc = _counts(_registry(), result.config.name)
         return _status_to_model(result, resource_count=rc, prompt_count=pc)
 
@@ -992,7 +1012,10 @@ def build_router(*, container: "Container") -> APIRouter:
         response_model=None,
     )
     async def remove_mcp_server(name: str) -> None:
-        removed = await _use_case().remove_server(name)
+        try:
+            removed = await _use_case().remove_server(name)
+        except McpServerReadOnlyError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         if not removed:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -1296,6 +1319,8 @@ def build_router(*, container: "Container") -> APIRouter:
                 header_values=header_values,
                 source=body.source or None,
             )
+        except McpServerReadOnlyError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         except McpCatalogInstallError as exc:
             return JSONResponse(
                 status_code=status.HTTP_400_BAD_REQUEST,

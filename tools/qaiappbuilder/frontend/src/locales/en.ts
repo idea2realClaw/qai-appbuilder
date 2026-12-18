@@ -16,10 +16,12 @@
 // =============================================================================
 
 import aiCoding from "./en/aiCoding";
+import aiHubDevice from "./en/aiHubDevice";
 import app from "./en/app";
 import appBuilder from "./en/appBuilder";
 import appConfig from "./en/appConfig";
 import auth from "./en/auth";
+import builderEnv from "./en/builderEnv";
 import channels from "./en/channels";
 import chat from "./en/chat";
 import chatErrors from "./en/chatErrors";
@@ -34,6 +36,7 @@ import depBroker from "./en/depBroker";
 import downloads from "./en/downloads";
 import error from "./en/error";
 import execBroker from "./en/execBroker";
+import extensions from "./en/extensions";
 import feishu from "./en/feishu";
 import favorites from "./en/favorites";
 import fontSize from "./en/fontSize";
@@ -84,10 +87,12 @@ import userMessageJump from "./en/userMessageJump";
 
 const en = {
   aiCoding,
+  aiHubDevice,
   app,
   appBuilder,
   appConfig,
   auth,
+  builderEnv,
   channels,
   chat,
   chatErrors,
@@ -102,6 +107,7 @@ const en = {
   downloads,
   error,
   execBroker,
+  extensions,
   feishu,
   favorites,
   fontSize,

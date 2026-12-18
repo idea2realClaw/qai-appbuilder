@@ -35,10 +35,15 @@ import re
 from typing import Any, Protocol, runtime_checkable
 
 __all__ = [
+    "HISTORY_IMAGE_REPLAY_MAX_IMAGES",
+    "HISTORY_IMAGE_REPLAY_PLACEHOLDER",
     "IMAGE_REF_PATTERN",
     "ImagePathResolver",
+    "attach_history_image_blocks",
+    "collect_replayable_image_refs",
     "extract_image_refs",
     "resolve_image_refs_to_vision_blocks",
+    "revert_history_image_blocks",
 ]
 
 # Markdown image syntax pointing at the chat image static mount. V1 parity
@@ -56,6 +61,13 @@ _MIME_MAP = {
     "gif": "image/gif",
     "webp": "image/webp",
 }
+
+# GenieAPIService's local decode path (stb_image) supports JPEG/PNG/GIF but
+# NOT WebP (see resolve_image_refs_to_vision_blocks docstring). This is
+# _MIME_MAP minus "webp" — the attachment picker (ChatComposer.vue) already
+# restricts local-model uploads to this same set; this is the backend
+# fallback for refs that bypass the picker (drag-drop, paste, direct API).
+_LOCAL_SUPPORTED_IMAGE_EXTS = {"jpg", "jpeg", "png", "gif"}
 
 # ── Cloud-copy image encoding ─────────────────────────────────────────────────
 # The ON-DISK original is ALWAYS kept as-is (full resolution, original format)
@@ -218,6 +230,7 @@ def resolve_image_refs_to_vision_blocks(
     placeholder_text: str = "请描述这张图片",
     cloud_format: str = _DEFAULT_CLOUD_FORMAT,
     cloud_quality: int = _DEFAULT_CLOUD_QUALITY,
+    is_local_model: bool = False,
 ) -> list[dict[str, Any]]:
     """Resolve image URLs to an OpenAI-Vision content-block list.
 
@@ -226,6 +239,20 @@ def resolve_image_refs_to_vision_blocks(
     references are stripped from ``source_text`` to form a leading text block;
     when nothing remains, ``placeholder_text`` is used so the model still gets
     a textual cue alongside the image(s).
+
+    ``is_local_model=True`` (an on-device ``local::`` turn) skips
+    :func:`_encode_for_cloud` entirely and sends the on-disk bytes/mime
+    UNCHANGED: the local decode path (GenieAPIService's ``stb_image``) does
+    not support WebP, so the ``_encode_for_cloud`` recompression — meant only
+    to shrink the payload for a CLOUD provider — silently produced an
+    undecodable image for every local-model image turn (``stb_image: failed
+    to load image``). Cloud turns are byte-for-byte unaffected.
+
+    ``is_local_model=True`` also skips any ref whose extension is outside
+    :data:`_LOCAL_SUPPORTED_IMAGE_EXTS`, so a WebP that slipped past the
+    frontend's ``accept`` filter (drag-drop, paste, direct API call) is
+    dropped instead of forwarded to a decoder that cannot read it — mirrors
+    ``_audio_refs.py``'s ``_SUPPORTED_EXTS`` skip-and-continue pattern.
 
     Returns ``[]`` when ``store`` is ``None``, no refs resolve to an existing
     file, or any error occurs (best-effort: this never raises so a streaming
@@ -245,17 +272,25 @@ def resolve_image_refs_to_vision_blocks(
             if disk_path is None or not disk_path.exists():
                 continue
             ext = disk_path.suffix.lstrip(".").lower()
+            if is_local_model and ext not in _LOCAL_SUPPORTED_IMAGE_EXTS:
+                continue
             mime = _MIME_MAP.get(ext, "image/jpeg")
             raw_bytes = disk_path.read_bytes()
-            # Recompress the CLOUD copy only (on-disk original is untouched) to
-            # the configured format/quality so it fits the provider's per-image
-            # cap and stays light in context. Applies uniformly to user uploads
-            # AND computer screenshots (both reach the cloud through this path).
-            cloud_bytes, cloud_mime = _encode_for_cloud(
-                raw_bytes, mime, fmt=cloud_format, quality=cloud_quality
-            )
-            b64_str = base64.b64encode(cloud_bytes).decode("ascii")
-            data_url = f"data:{cloud_mime};base64,{b64_str}"
+            if is_local_model:
+                # On-device turn: the local decoder only understands the
+                # original on-disk format (see docstring) — never recompress.
+                out_bytes, out_mime = raw_bytes, mime
+            else:
+                # Recompress the CLOUD copy only (on-disk original is
+                # untouched) to the configured format/quality so it fits the
+                # provider's per-image cap and stays light in context.
+                # Applies uniformly to user uploads AND computer screenshots
+                # (both reach the cloud through this path).
+                out_bytes, out_mime = _encode_for_cloud(
+                    raw_bytes, mime, fmt=cloud_format, quality=cloud_quality
+                )
+            b64_str = base64.b64encode(out_bytes).decode("ascii")
+            data_url = f"data:{out_mime};base64,{b64_str}"
             blocks.append(
                 {"type": "image_url", "image_url": {"url": data_url}}
             )
@@ -275,3 +310,173 @@ def resolve_image_refs_to_vision_blocks(
     )
     content_blocks.extend(blocks)
     return content_blocks
+
+
+# ── History image replay ──────────────────────────────────────────────────────
+# Only the CURRENT turn's images reach the model as vision blocks; a rebuilt
+# history replays each past user turn as plain text (its ``![..](/api/images/
+# files/..)`` markdown), so on turn 2 the model can no longer see turn 1's
+# image. The helpers below re-attach the pixels of the MOST RECENT past image
+# turns to an already-built wire, bounded by an image budget.
+
+#: Max number of past images re-sent per request (newest first). ``0``
+#: disables history image replay entirely.
+HISTORY_IMAGE_REPLAY_MAX_IMAGES = 2
+
+#: Text block for a replayed message whose text was ONLY image markdown (the
+#: current turn's "请描述这张图片" placeholder would read as a fresh request).
+HISTORY_IMAGE_REPLAY_PLACEHOLDER = "[earlier image]"
+
+
+def _role_of(msg: Any) -> str:
+    """Role string of a ``Message`` (``role.value``) or a wire dict."""
+    if isinstance(msg, dict):
+        return str(msg.get("role") or "")
+    role = getattr(msg, "role", None)
+    return str(getattr(role, "value", role) or "")
+
+
+def collect_replayable_image_refs(
+    history: tuple[Any, ...] | list[Any],
+    *,
+    model_id: str | None,
+) -> frozenset[str]:
+    """Image URLs from past user turns that ``model_id`` already accepted.
+
+    No vision-capability flag exists, so the gate is empirical: a user
+    message's refs qualify only when the assistant reply that answered it
+    (the next ``assistant`` message before the next ``user`` message) was
+    produced by ``model_id`` — proof this model took that image without an
+    error. After a switch to another (possibly text-only) model, history
+    images are not re-sent, so the switch can never turn into a 400 on
+    every later turn.
+
+    Pure: reads ``Message``-shaped objects (``role.value`` /
+    ``content.text`` / ``model_id``); plain-dict rows (compressed history)
+    carry no ``model_id`` and never qualify.
+    """
+    if not model_id or not history:
+        return frozenset()
+    items = list(history)
+    eligible: set[str] = set()
+    for i, msg in enumerate(items):
+        if isinstance(msg, dict) or _role_of(msg) != "user":
+            continue
+        refs = extract_image_refs(
+            getattr(getattr(msg, "content", None), "text", "") or ""
+        )
+        if not refs:
+            continue
+        for nxt in items[i + 1 :]:
+            nxt_role = _role_of(nxt)
+            if nxt_role == "user":
+                break
+            if nxt_role == "assistant":
+                if (
+                    not isinstance(nxt, dict)
+                    and getattr(nxt, "model_id", None) == model_id
+                ):
+                    eligible.update(refs)
+                break
+    return frozenset(eligible)
+
+
+def attach_history_image_blocks(
+    messages: list[dict[str, Any]],
+    *,
+    store: ImagePathResolver | None,
+    eligible_refs: frozenset[str] | set[str],
+    max_images: int = HISTORY_IMAGE_REPLAY_MAX_IMAGES,
+    start: int = 0,
+    cloud_format: str = _DEFAULT_CLOUD_FORMAT,
+    cloud_quality: int = _DEFAULT_CLOUD_QUALITY,
+    cache: dict[str, list[dict[str, Any]]] | None = None,
+) -> int:
+    """Re-attach vision blocks to the most recent past image turns, in place.
+
+    Walks ``messages[start:-1]`` newest → oldest (the last element is the
+    CURRENT user turn and is never touched; ``start`` skips a compaction
+    checkpoint's frozen head). A ``role: user`` row with ``str`` content is
+    converted to an OpenAI-Vision block list (text kept, markdown stripped)
+    only when EVERY image ref in it is in ``eligible_refs`` and fits the
+    remaining ``max_images`` budget — whole-message granularity, so a turn
+    never keeps some of its images and loses others. The walk stops at the
+    first eligible message that does not fit (an older image never jumps
+    over a newer one). A message whose files are all gone keeps its text
+    and consumes no budget.
+
+    Converted rows are REPLACED with new dicts (the source rows may be
+    shared, e.g. a checkpoint's ``compacted_wire``). ``cache`` (when given)
+    maps each row's original text → its resolved blocks (``[]`` when nothing
+    resolved): a later call with the same cache reuses them instead of
+    re-reading + re-encoding the files every agentic round (and keeps the
+    bytes identical across rounds), and :func:`revert_history_image_blocks`
+    uses it to undo the replay before a wire is fed to compaction. Returns
+    the number of image blocks attached.
+    """
+    # Need at least one history row before the trailing current turn.
+    if max_images <= 0 or store is None or not eligible_refs or not messages[:-1]:
+        return 0
+    remaining = int(max_images)
+    attached = 0
+    lo = max(0, int(start or 0))
+    for i in range(len(messages) - 2, lo - 1, -1):
+        msg = messages[i]
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        text = msg.get("content")
+        if not isinstance(text, str):
+            continue
+        refs = extract_image_refs(text)
+        if not refs or not all(r in eligible_refs for r in refs):
+            continue
+        if len(refs) > remaining:
+            break
+        blocks = cache.get(text) if cache is not None else None
+        if blocks is None:
+            blocks = resolve_image_refs_to_vision_blocks(
+                store=store,
+                image_refs=refs,
+                source_text=text,
+                placeholder_text=HISTORY_IMAGE_REPLAY_PLACEHOLDER,
+                cloud_format=cloud_format,
+                cloud_quality=cloud_quality,
+            )
+            if cache is not None:
+                cache[text] = blocks
+        n = sum(1 for b in blocks if b.get("type") == "image_url")
+        if not n:
+            continue
+        messages[i] = {**msg, "content": blocks}
+        remaining -= n
+        attached += n
+        if remaining <= 0:
+            break
+    return attached
+
+
+def revert_history_image_blocks(
+    messages: list[dict[str, Any]],
+    cache: dict[str, list[dict[str, Any]]] | None,
+) -> list[dict[str, Any]]:
+    """Undo :func:`attach_history_image_blocks` on a wire (returns a new list).
+
+    Every ``role: user`` row whose content is one of the ``cache``'s block
+    lists (the same object, or an equal copy) gets its original markdown
+    text back, so replayed data URLs never reach a compaction input (whose
+    verbatim tail is persisted in the checkpoint). Rows are replaced, not
+    mutated; every other row passes through unchanged.
+    """
+    if not cache:
+        return messages
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        row = msg
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list) and content and msg.get("role") == "user":
+            for text, blocks in cache.items():
+                if blocks and (content is blocks or content == blocks):
+                    row = {**msg, "content": text}
+                    break
+        out.append(row)
+    return out

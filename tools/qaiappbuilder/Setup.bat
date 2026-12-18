@@ -4,14 +4,14 @@ REM Copyright (c) 2026 Qualcomm Technologies, Inc. and/or its subsidiaries.
 REM SPDX-License-Identifier: BSD-3-Clause
 REM ---------------------------------------------------------------------
 REM QAIModelBuilder - One-click Python environment setup (uv)
-REM Downloads uv, installs Python 3.13 ARM64 native, creates venv in %LOCALAPPDATA%\QAIModelBuilder\envs, installs dependencies.
+REM Downloads uv, installs Python 3.13 ARM64 native, creates venv in <repo>\envs (git-ignored), installs dependencies.
 
 REM NOTE: Do NOT use "chcp 65001" here - it causes cmd.exe to silently drop leading
 REM       characters from command output on some Windows versions (known OS bug).
 
 echo.
 echo  +--------------------------------------------------+
-echo  ^|   QAI ModelBuilder  -  Setup Python Environment  ^|
+echo  ^|   QAI Appbuilder  -  Setup Python Environment  ^|
 echo  +--------------------------------------------------+
 echo.
 
@@ -27,10 +27,28 @@ REM and uv does not receive absolute paths with spaces or CJK characters.
 cd /d "%ROOT_DIR%"
 
 REM --- Argument parsing -------------------------------------------------------
-REM   --no-builder : skip the QAIRT model-builder environment (Step 8, ~2GB SDK
-REM                  download + x64 venv + VS build tools). The base runtime
-REM                  (pre-built models) does NOT need it.
-REM   --no-pause   : do not pause at the end (for non-interactive / scripted runs).
+REM DEFAULT INSTALL = fast base runtime only: Python venv + dependencies +
+REM pre-built-model inference. Heavy optional components are OPT-IN:
+REM   --builder       : QAIRT model-builder env (Step 8: ~2GB SDK download + x64
+REM                     converter venv + VS build tools). Needed only to CONVERT
+REM                     models; pre-built models run without it.
+REM   --voice-models  : pre-download Whisper / Zipformer / MeloTTS weights (Step
+REM                     7b). Otherwise fetched on first use by the runtime
+REM                     (weight_downloader.py).
+REM   --git           : PortableGit (Step 5). Puts git + Unix tools (grep/sed/ls ...) on the
+REM                     PATH of exec's cmd/PowerShell commands. It does NOT enable exec
+REM                     shell='sh': that uses the system Git for Windows (install it separately).
+REM   --frontend      : portable Node.js + pnpm (Step 5b). Only needed for Build.bat.
+REM   --full          : all of the above (the old default on arm64).
+REM   --desktop       : Rust + tauri-cli (Step 9). Implies --builder (the MSVC C++
+REM                     tools from Step 8.3 are required to compile tauri-cli).
+REM   --no-builder    : kept for compatibility; the builder is already OFF by
+REM                     default. An explicit --no-builder wins over the
+REM                     implication of --desktop / --full.
+REM   --no-pause      : do not pause at the end (for non-interactive / scripted runs).
+REM   --with-vendor   : ARM64 only. Also download vendor-deps.7z (~210MB, aidevhome.com)
+REM                     and use its pre-built wheels / data. OFF by default: every
+REM                     dependency is taken from PyPI instead (no bundle download).
 REM This script merges the former V1 Setup_Builder_Env.bat in full (Step 8);
 REM everything runs in-process via scripts\setup\setup_qairt_env.py and
 REM scripts\setup\install_vs.ps1 - it does NOT depend on the qai.exe CLI.
@@ -41,20 +59,34 @@ REM                  end-user install does NOT need them. Default OFF. NOTE:
 REM                  Playwright + the ~150MB Chromium browser are now installed
 REM                  by DEFAULT (the ``search`` runtime extra + Step 4d), because
 REM                  the web-search browser engine needs them at runtime.
-set "NO_BUILDER=0"
+REM NO_BUILDER is left unset here (not 0/1) so an explicit --builder /
+REM --no-builder can be told apart from "no flag passed"; the default (1, or 0
+REM when --desktop / --full implies it) is applied right after argument parsing.
+set "NO_BUILDER="
+set "_IMPLY_BUILDER=0"
+set "VOICE_MODELS=0"
+set "WITH_GIT=0"
+set "WITH_FRONTEND=0"
 set "NO_PAUSE=0"
 set "DEV_EXTRAS=0"
 set "DESKTOP_EXTRAS=0"
 set "FORCED_ARCH="
+set "WITH_VENDOR=0"
 :parse_setup_args
 if "%~1"=="" goto :args_done
 if /i "%~1"=="--help" goto :print_help
 if /i "%~1"=="-h" goto :print_help
 if /i "%~1"=="/?" goto :print_help
 if /i "%~1"=="--no-builder" ( set "NO_BUILDER=1" & shift & goto :parse_setup_args )
+if /i "%~1"=="--builder" ( set "NO_BUILDER=0" & shift & goto :parse_setup_args )
 if /i "%~1"=="--no-pause" ( set "NO_PAUSE=1" & shift & goto :parse_setup_args )
 if /i "%~1"=="--dev" ( set "DEV_EXTRAS=1" & shift & goto :parse_setup_args )
-if /i "%~1"=="--desktop" ( set "DESKTOP_EXTRAS=1" & shift & goto :parse_setup_args )
+if /i "%~1"=="--desktop" ( set "DESKTOP_EXTRAS=1" & set "_IMPLY_BUILDER=1" & shift & goto :parse_setup_args )
+if /i "%~1"=="--voice-models" ( set "VOICE_MODELS=1" & shift & goto :parse_setup_args )
+if /i "%~1"=="--git" ( set "WITH_GIT=1" & shift & goto :parse_setup_args )
+if /i "%~1"=="--frontend" ( set "WITH_FRONTEND=1" & shift & goto :parse_setup_args )
+if /i "%~1"=="--with-vendor" ( set "WITH_VENDOR=1" & shift & goto :parse_setup_args )
+if /i "%~1"=="--full" ( set "VOICE_MODELS=1" & set "WITH_GIT=1" & set "WITH_FRONTEND=1" & set "_IMPLY_BUILDER=1" & shift & goto :parse_setup_args )
 if /i "%~1"=="--arch" goto :opt_arch
 shift & goto :parse_setup_args
 :opt_arch
@@ -132,6 +164,15 @@ if /i "%PROCESSOR_ARCHITEW6432%"=="AMD64" set "HOST_ARCH=x64"
 set "_ARCH_SOURCE=auto-detected"
 :arch_resolved
 
+REM Apply the NO_BUILDER default. It is the same on every architecture now: the
+REM model-builder env (Step 8) is OFF unless asked for. Only when neither
+REM --builder nor --no-builder was passed (NO_BUILDER still unset): --desktop /
+REM --full imply it ON, otherwise OFF. An explicit flag always wins.
+if not defined NO_BUILDER (
+    set "NO_BUILDER=1"
+    if "%_IMPLY_BUILDER%"=="1" set "NO_BUILDER=0"
+)
+
 REM Per-arch variable group. arm64 branch reproduces the previous hardcoded values.
 if /i "%HOST_ARCH%"=="x64" (
     set "UV_ARCH=x86_64"
@@ -158,7 +199,9 @@ if /i "%HOST_ARCH%"=="x64" (
     set "VCREDIST_ARCH=arm64"
     set "SIGNED_PY_ARCH=arm64"
     set "SIGNED_PY_SHA256=3090f98038f332ceeca0ba40d77b7a4d94a4a25b7107e6cf341547e91d983f18"
-    set "PY310_UV_SPEC=cpython-3.10-windows-aarch64"
+    REM The model-conversion venv (.venv_x64_310) is ALWAYS x86_64 Python 3.10,
+    REM even on ARM64 hosts (QAIRT converter ships x86_64 binaries only).
+    set "PY310_UV_SPEC=cpython-3.10-windows-x86_64"
 )
 REM Full dotted python.org version used ONLY on the WDAC/Code-Integrity fallback
 REM path (Step 2b): when this machine's Enterprise policy blocks uv's unsigned
@@ -198,7 +241,8 @@ set "UV_BIN_DIR=data\bin\uv"
 set "UV_EXE=data\bin\uv\uv.exe"
 set "UV_URL=https://github.com/astral-sh/uv/releases/latest/download/uv-%UV_ARCH%-pc-windows-msvc.zip"
 set "UV_ZIP=data\downloads\_uv_tmp.zip"
-set "VENV_DIR=%LOCALAPPDATA%\QAIModelBuilder\envs\%VENV_DIR_NAME%"
+set "ENVS_DIR=%ROOT_DIR%envs"
+set "VENV_DIR=%ENVS_DIR%\%VENV_DIR_NAME%"
 set "VENDOR_DIR=vendor"
 set "WHL_DIR=vendor\whl"
 REM Only ARM64-native wheels that PyPI does NOT provide (or has revoked
@@ -211,8 +255,8 @@ REM IMPORTANT: do NOT delete files from vendor\whl\.  Three wheels
 REM (aiohttp 3.13.5 / cryptography 45.0.5 / MarkupSafe 2.1.5) have been
 REM revoked from PyPI for cp313 ARM64 and the local copies are the only
 REM source.  See vendor\whl\README.md.
-set "WHL_QAI_APPBUILDER=vendor\whl\qai_appbuilder-2.48.40-cp313-cp313-win_arm64.whl"
-set "WHL_CLAUDE_AGENT_SDK=vendor\whl\claude_agent_sdk-0.1.72-py3-none-win_arm64.whl"
+REM qai_appbuilder is NOT vendored any more: its version follows scripts\qairt_release.json and it is downloaded from
+REM the GitHub release (see Step 4e), so the bundled vendor\whl copy (an older version) is ignored.
 set "WHL_RIPGREP=vendor\whl\ripgrep-15.0.0-py3-none-win_arm64.whl"
 set "WHL_KALDI=vendor\whl\kaldi_native_fbank-1.22.3-cp313-cp313-win_arm64.whl"
 set "WHL_PYCLIPPER=vendor\whl\pyclipper-1.4.0-cp313-cp313-win_arm64.whl"
@@ -229,7 +273,7 @@ set "WHL_GRIMP=vendor\whl\grimp-3.14-cp313-cp313-win_arm64.whl"
 if not exist "data\bin\uv" mkdir "data\bin\uv"
 if not exist "data\bin\aria2c" mkdir "data\bin\aria2c"
 if not exist "data\bin\7zr" mkdir "data\bin\7zr"
-if not exist "%LOCALAPPDATA%\QAIModelBuilder\envs" mkdir "%LOCALAPPDATA%\QAIModelBuilder\envs"
+if not exist "%ENVS_DIR%" mkdir "%ENVS_DIR%"
 if not exist "%DL_DIR%" mkdir "%DL_DIR%"
 
 REM --- Step 0: Download aria2c if not present (needed for fast multi-thread downloads) ---
@@ -244,10 +288,22 @@ REM Even so, we route it through the SAME wrapper so:
 REM   1) the PS fallback gets retry + size-check protection,
 REM   2) aria2c failing here is non-fatal (script logs [WARN] and continues
 REM      to the PowerShell-only path for everything downstream).
-if exist "data\bin\aria2c\aria2c.exe" goto :aria2c_ready
+REM The binary must match HOST_ARCH: aria2 upstream only publishes x64, so arm64 uses the minnyres build (the same
+REM URL as src\qai\service_release\infrastructure\aria2c_daemon.py). An existing copy of the wrong arch (e.g. an x64
+REM aria2c left by an older setup on an arm64 machine) is deleted and re-downloaded, never reused.
+if /i "%HOST_ARCH%"=="arm64" (
+    set "ARIA2C_URL=https://github.com/minnyres/aria2-windows-arm64/releases/download/v1.37.0/aria2_1.37.0_arm64.zip"
+) else (
+    set "ARIA2C_URL=https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip"
+)
+if not exist "data\bin\aria2c\aria2c.exe" goto :aria2c_download
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\setup\check_pe_arch.ps1" -Path "data\bin\aria2c\aria2c.exe" -Arch %HOST_ARCH%
+if not errorlevel 1 goto :aria2c_ready
+echo [INFO] Replacing aria2c with the %HOST_ARCH% build...
+del /f /q "data\bin\aria2c\aria2c.exe" 2>nul
 
-echo [INFO] Downloading aria2c ^(multi-thread downloader^)...
-set "ARIA2C_URL=https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip"
+:aria2c_download
+echo [INFO] Downloading aria2c %HOST_ARCH% ^(multi-thread downloader^)...
 set "ARIA2C_ZIP=%DL_DIR%\_aria2c_tmp.zip"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\setup\download_with_aria2c.ps1" ^
     -Url "%ARIA2C_URL%" ^
@@ -266,9 +322,13 @@ if errorlevel 1 (
 echo [INFO] Extracting aria2c.exe...
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
     "Expand-Archive -Path '%ARIA2C_ZIP%' -DestinationPath '%DL_DIR%\_aria2c_tmp' -Force; " ^
-    "Get-ChildItem '%DL_DIR%\_aria2c_tmp' -Recurse -Filter 'aria2c.exe' | Copy-Item -Destination 'data\bin\aria2c\aria2c.exe' -Force; " ^
+    "Get-ChildItem '%DL_DIR%\_aria2c_tmp' -Recurse -Filter 'aria2c.exe' | Select-Object -First 1 | Copy-Item -Destination 'data\bin\aria2c\aria2c.exe' -Force; " ^
     "Remove-Item '%DL_DIR%\_aria2c_tmp' -Recurse -Force"
 del /f /q "%ARIA2C_ZIP%" 2>nul
+if not exist "data\bin\aria2c\aria2c.exe" goto :aria2c_check_done
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\setup\check_pe_arch.ps1" -Path "data\bin\aria2c\aria2c.exe" -Arch %HOST_ARCH%
+if errorlevel 1 del /f /q "data\bin\aria2c\aria2c.exe" 2>nul
+:aria2c_check_done
 
 if exist "data\bin\aria2c\aria2c.exe" (
     echo [OK]   aria2c installed: data\bin\aria2c\aria2c.exe
@@ -289,7 +349,11 @@ REM
 REM Idempotent: if all four dirs already exist (dev checkout, or a prior run),
 REM the download is skipped. Non-fatal: a failure only warns; if vendor\whl\
 REM ends up missing, Step 4a is skipped and uv falls back to PyPI.
-call :fetch_vendor_deps
+if "%WITH_VENDOR%"=="1" (
+    call :fetch_vendor_deps
+) else (
+    echo [INFO] vendor-deps.7z is not used ^(pass --with-vendor to download it^).
+)
 
 REM --- Step 0c: Download guard64.dll (native file-guard DLL, ARM64 + x64) ---
 REM
@@ -353,17 +417,22 @@ set "PATH=%UV_BIN_DIR%;%PATH%"
 REM Use system certificates so uv trusts the corporate proxy certificate store
 set "UV_SYSTEM_CERTS=1"
 
+REM uv's default HTTP timeout is 30s, which is far too short for large wheels
+REM (tensorflow ~300MB, torch, ...) behind a slow / proxied link: the download
+REM times out 3x and the install fails. Raise it, unless the user already set one.
+if not defined UV_HTTP_TIMEOUT set "UV_HTTP_TIMEOUT=300"
+if not defined UV_HTTP_RETRIES set "UV_HTTP_RETRIES=5"
+
 REM --- Step 2: Install Python 3.13 (ARM64 native) ---
-REM Idempotent: skip the (re)install when uv can already resolve a managed
-REM cpython-3.13 ARM64 interpreter. ``uv python find`` returns exit 0 + the
-REM interpreter path when present; only then do we avoid the slower
-REM ``uv python install`` round-trip (which is itself idempotent but prints
-REM "already installed" and re-resolves every run).
+REM ALWAYS run ``uv python install`` (no ``uv python find`` pre-check). It is idempotent and fast when
+REM everything is in place, AND it repairs a half-removed install: uv keeps the real interpreter in
+REM cpython-3.13.<patch>-...-none plus a minor-version link cpython-3.13-...-none, and every venv's
+REM pyvenv.cfg ``home`` points at that LINK. ``uv python find`` is satisfied by the versioned folder
+REM alone, so a deleted link (e.g. by an older uninstall) was never recreated and every venv built on
+REM it - including another installation's - failed with "uv trampoline failed to spawn Python".
 REM NOTE: use a goto-based branch (not if/else blocks) so the literal "(ARM64)"
 REM in the echo text below is never parsed as a cmd block delimiter.
-uv python find %PY_SPEC% >nul 2>&1
-if not errorlevel 1 goto :py313_ready
-echo [INFO] Installing Python 3.13 ^(%HOST_ARCH%^)...
+echo [INFO] Installing / checking Python 3.13 ^(%HOST_ARCH%^)...
 REM --no-bin: skip writing python3.13.exe shim into ~/.local/bin (we use the
 REM venv's python.exe directly; the shim PATH-warning + leftover-shim
 REM "Failed to install executable" line otherwise alarm users for no reason).
@@ -371,10 +440,6 @@ REM --no-registry: skip Windows registry registration (one fewer thing to
 REM clean up at uninstall time; the venv reference works without it).
 uv python install --no-bin --no-registry %PY_SPEC%
 if errorlevel 1 goto :python_error
-goto :py313_done
-:py313_ready
-echo [SKIP] Python 3.13 already installed ^(%HOST_ARCH%, uv-managed^).
-:py313_done
 
 REM --- Step 2b: Ensure the Visual C++ runtime the managed CPython needs -------
 REM uv's managed CPython (python-build-standalone) dynamically links the MSVC
@@ -541,7 +606,7 @@ REM State-Truth-First (AGENTS.md): probe the REAL completion marker, not a
 REM proxy. The old check imported only ``fastapi`` -- but fastapi is one of
 REM the FIRST packages to land during ``uv pip install -r pyproject.toml``,
 REM so a run that was interrupted after fastapi but before the rest
-REM (structlog, claude_agent_sdk, ...) would leave a HALF-installed venv that
+REM (structlog, croniter, ...) would leave a HALF-installed venv that
 REM still passed ``import fastapi`` -- and the skip below then made that
 REM broken state permanent (Setup printed SUCCESS but Start.bat crashed with
 REM ``No module named 'structlog'``).
@@ -550,14 +615,6 @@ REM Fix: require the WHOLE dependency closure to import -- NOT ``qai`` itself
 REM (the app source is never installed into this venv; it is loaded via
 REM PYTHONPATH from %ROOT_DIR%src, see above) -- and ``structlog`` (a
 REM late-installed runtime dep). If ANY is missing we do NOT skip; we fall
-REM
-REM ``claude_agent_sdk`` is included in the probe too: Step 4a installs its
-REM vendored wheel with ``--no-deps`` and Step 4b2 resolves its ``mcp`` (and
-REM sub-deps) via the ``[cc-sdk]`` extra. A venv left by an OLDER Setup.bat that
-REM installed the SDK wheel but never pulled ``mcp`` imports ``fastapi/.../qai``
-REM fine yet fails ``import claude_agent_sdk`` (``No module named 'mcp'``) and
-REM degrades the CC backend to pure-HTTP. Probing it here makes such a venv
-REM fall through to the (idempotent) install so the missing ``mcp`` is healed.
 REM
 REM ``croniter`` is probed for the same self-heal reason: it is a runtime dep
 REM (pyproject [project].dependencies) added with the scheduled-task feature,
@@ -584,9 +641,9 @@ REM ``browserforge`` is probed for the same reason: it generates the dynamic
 REM per-request browser fingerprint the keyless scrapers use to evade bot
 REM detection (import-guarded, so its absence only drops back to a static
 REM header set), and ships a pure-Python wheel so probing it forces no rebuild.
-"%VENV_DIR%\Scripts\python.exe" -c "import fastapi, uvicorn, structlog, claude_agent_sdk, croniter, playwright, selectolax, lxml, browserforge, paramiko" >nul 2>&1
+"%VENV_DIR%\Scripts\python.exe" -c "import fastapi, uvicorn, structlog, croniter, playwright, selectolax, lxml, browserforge, paramiko" >nul 2>&1
 if not errorlevel 1 (
-    echo [SKIP] Dependencies already installed and complete ^(fastapi, uvicorn, structlog, claude_agent_sdk, croniter, playwright, paramiko^). Skipping pip steps.
+    echo [SKIP] Dependencies already installed and complete ^(fastapi, uvicorn, structlog, croniter, playwright, paramiko^). Skipping pip steps.
     goto :skip_all_installs
 )
 echo [INFO] Dependency closure incomplete or missing; running full install to ^(re^)complete it...
@@ -607,8 +664,7 @@ REM sdist (and fail because the dev box has no native toolchain).
 REM
 REM ``--no-deps`` is critical: a couple of these wheels declare
 REM transitive dependencies that PyPI only ships as sdist on ARM64
-REM (e.g. claude-agent-sdk -> mcp -> pyjwt[crypto] -> cryptography sdist
-REM for newer versions).  We just want the wheel file unpacked into the
+REM (e.g. a wheel that needs a newer cryptography sdist).  We just want the wheel file unpacked into the
 REM venv; the proper resolution of all transitives happens in step 4b2.
 REM
 REM IMPORTANT: vendor\whl\ files are precious - three wheels
@@ -621,12 +677,17 @@ REM x64 cp313 wheels on PyPI). qai_appbuilder is NOT on PyPI -- it is downloaded
 REM from GitHub releases and installed separately after :skip_all_installs (see
 REM the :qai_appbuilder_x64 section). No _constraints_tmp.txt is written, so the
 REM 4b2/4b-extra branches below take their PyPI-only (no --find-links) path.
+set "VENDOR_WHLS_INSTALLED=0"
 if /i "%HOST_ARCH%"=="x64" goto :skip_vendor_whls
+if not "%WITH_VENDOR%"=="1" (
+    echo [INFO] ARM64: the vendor-deps bundle is not used ^(pass --with-vendor to opt in^); dependencies come from PyPI.
+    echo [INFO]   Token counting stays exact through a built-in pure-Python tokenizer ^(vocabulary fetched on first start^).
+    echo [INFO]   Not available this way: App Builder models that need pyclipper.
+    goto :skip_vendor_whls
+)
 if not exist "%WHL_DIR%" goto :skip_vendor_whls
 echo [INFO] Installing pre-built ARM64 wheels from %WHL_DIR%...
 uv pip install --no-deps ^
-    "%WHL_QAI_APPBUILDER%" ^
-    "%WHL_CLAUDE_AGENT_SDK%" ^
     "%WHL_RIPGREP%" ^
     "%WHL_KALDI%" ^
     "%WHL_PYCLIPPER%" ^
@@ -650,15 +711,14 @@ REM upgrade them and rebuild from sdist.
     echo MarkupSafe==2.1.5
     echo numpy==2.3.1
     echo opencv-python-headless==4.10.0.84
-    echo qai_appbuilder==2.48.40
     echo soundfile==0.13.1
     echo tiktoken==0.12.0
     echo grimp==3.14
-    echo claude-agent-sdk==0.1.72
     echo ripgrep==15.0.0
     echo kaldi-native-fbank==1.22.3
     echo pyclipper==1.4.0
 ) > "_constraints_tmp.txt"
+set "VENDOR_WHLS_INSTALLED=1"
 
 :skip_vendor_whls
 REM --- Step 4b: Install all runtime dependencies (from pyproject.toml) ---
@@ -688,23 +748,7 @@ REM %ROOT_DIR%src before invoking ``python -m apps.cli`` /
 REM ``apps.cli.serve`` / ``scripts.init.uninstall`` directly, so each
 REM installation always resolves its own source regardless of which project
 REM last ran Setup.bat in this venv.
-REM
-REM The ``[cc-sdk]`` extra is included so the Claude Code SDK backend
-REM (``claude_agent_sdk``, V1 file checkpoint/rewind parity) is actually
-REM USABLE: Step 4a pre-installs the vendored ARM64 ``claude_agent_sdk`` wheel
-REM with ``--no-deps``, which deliberately skips its transitive dependencies
-REM (chiefly ``mcp``). Without this extra, ``import claude_agent_sdk`` fails at
-REM ``from mcp.types import ToolAnnotations`` with ``No module named 'mcp'`` and
-REM the CC backend silently degrades to the pure-HTTP adapter. Resolving the
-REM ``[cc-sdk]`` extra here pulls ``mcp`` (and its sub-deps: httpx-sse /
-REM jsonschema / pyjwt / pywin32 / sse-starlette / rpds-py, all wheels on PyPI
-REM / vendor\whl) so the SDK imports cleanly. ``claude_agent_sdk`` itself stays
-REM satisfied by the already-installed vendored wheel (``--find-links``).
-REM The extra remains OPTIONAL in pyproject.toml (cloud-only / Linux installs
-REM that never run Setup.bat are not forced to pull it; the SDK provider is
-REM import-guarded) -- Setup.bat is the Windows full-install entry point, so it
-REM enables the extra explicitly here.
-echo [INFO] Installing dependencies ^(uv pip install -r pyproject.toml --extra cc-sdk --extra search^)...
+echo [INFO] Installing dependencies ^(uv pip install -r pyproject.toml --extra search^)...
 REM The ``search`` extra (playwright + selectolax + lxml) is a RUNTIME extra
 REM installed by DEFAULT (not gated on --dev). TWO runtime features depend on
 REM it: (1) the ``web`` search provider's browser-backed ``google_browser``
@@ -714,12 +758,10 @@ REM control). Both share the SAME pinned ``playwright==1.61.0`` + the Chromium
 REM binary fetched in Step 4d, so installing this by default gives end users
 REM both the browser search path AND the browser tool out of the box.
 if exist "_constraints_tmp.txt" (
-    uv pip install -r pyproject.toml --extra cc-sdk --extra search --find-links "%WHL_DIR%" -c "_constraints_tmp.txt"
-) else if /i "%HOST_ARCH%"=="x64" (
-    REM x64: no vendored wheels, resolve everything from PyPI.
-    uv pip install -r pyproject.toml --extra cc-sdk --extra search
+    uv pip install -r pyproject.toml --extra search --find-links "%WHL_DIR%" -c "_constraints_tmp.txt"
 ) else (
-    uv pip install -r pyproject.toml --extra cc-sdk --extra search --find-links "%WHL_DIR%"
+    REM x64, or ARM64 without the vendor bundle: resolve everything from PyPI.
+    uv pip install -r pyproject.toml --extra search
 )
 if errorlevel 1 goto :install_error
 
@@ -743,12 +785,10 @@ if not "%DEV_EXTRAS%"=="1" (
 )
 echo [INFO] Installing dev + e2e extras from pyproject.toml...
 if exist "_constraints_tmp.txt" (
-    uv pip install --find-links "%WHL_DIR%" -c "_constraints_tmp.txt" -r pyproject.toml --extra dev --extra e2e --extra cc-sdk
-) else if /i "%HOST_ARCH%"=="x64" (
-    REM x64: no vendored wheels, resolve everything from PyPI.
-    uv pip install -r pyproject.toml --extra dev --extra e2e --extra cc-sdk
+    uv pip install --find-links "%WHL_DIR%" -c "_constraints_tmp.txt" -r pyproject.toml --extra dev --extra e2e
 ) else (
-    uv pip install --find-links "%WHL_DIR%" -r pyproject.toml --extra dev --extra e2e --extra cc-sdk
+    REM x64, or ARM64 without the vendor bundle: resolve everything from PyPI.
+    uv pip install -r pyproject.toml --extra dev --extra e2e
 )
 if errorlevel 1 goto :install_error
 
@@ -769,14 +809,17 @@ echo [INFO] pip is ready in .venv.
 REM --- Step 4d: Install Playwright Chromium browser (DEFAULT) ------------------
 REM The ``playwright`` package is installed by DEFAULT via the ``search`` extra
 REM (Step 4b2). This step downloads the pinned ~150MB Chromium 149 binary into
-REM the user-scoped cache at %LOCALAPPDATA%\ms-playwright\chromium-*. It is
+REM the app's own %ENVS_DIR%\ms-playwright (removed together with the venvs; not
+REM Playwright's shared per-user cache %LOCALAPPDATA%\ms-playwright). The backend
+REM points Playwright at the same folder at startup. It is
 REM needed by BOTH runtime consumers: the ``web`` search ``google_browser``
 REM engine AND the interactive ``browser`` agent tool. Idempotent (re-run is a
 REM fast no-op once the browser is cached). Non-fatal: a download failure only
 REM warns — the search browser engine self-disables via its import/launch guard
 REM (keyless + API search engines keep working), and the ``browser`` tool is
 REM SERVICE_GATED so it simply stays unadvertised until Chromium is present.
-echo [INFO] Installing Playwright Chromium browser ^(skipped if already present^)...
+echo [INFO] Installing Playwright Chromium browser into %ENVS_DIR%\ms-playwright ^(skipped if already present^)...
+set "PLAYWRIGHT_BROWSERS_PATH=%ENVS_DIR%\ms-playwright"
 "%VENV_DIR%\Scripts\python.exe" -m playwright install chromium 2>nul
 if errorlevel 1 (
     echo [WARN] Playwright Chromium install failed. The browser-backed Google
@@ -818,33 +861,47 @@ REM must always match the pinned wheel in vendor\whl\. Because the general dep
 REM skip-check above (import qai) cannot distinguish versions, we unconditionally
 REM force-reinstall here so a version bump is never missed on re-run.
 REM
-REM ARM64: vendored wheel lives in vendor\whl\ (pre-downloaded, offline-safe).
-REM x64: NOT vendored (x64 hosts are typically online); download from GitHub
-REM      release on first install, cache in data\downloads\, install from cache.
-REM      Skip download if already cached AND the correct version is installed.
-set "QAI_APPBUILDER_VERSION=2.48.40"
+REM ARM64: from PyPI (pyproject.toml); this step only verifies the minimum version (see below).
+REM x64: the pure-x86_64 build (<tag>.1) from the GitHub release whose tag is the first three numeric parts of
+REM      qairt_version in scripts\qairt_release.json (2.51.40.260930 -> v2.51.40), cached in data\downloads\ and
+REM      skipped when exactly that version is installed. (The PyPI win_amd64 wheel is an ARM64EC build that does not
+REM      load on an x64 CPU, so x64 never installs it from PyPI.)
+set "QAIRT_VERSION_AB="
+for /f "usebackq delims=" %%V in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "try { (Get-Content -Raw -LiteralPath '%ROOT_DIR%scripts\qairt_release.json' | ConvertFrom-Json).qairt_version } catch { exit 1 }" 2^>nul`) do set "QAIRT_VERSION_AB=%%V"
+set "QAI_APPBUILDER_VERSION="
+if defined QAIRT_VERSION_AB for /f "usebackq delims=" %%T in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "if ('%QAIRT_VERSION_AB%' -match '^(\d+\.\d+\.\d+)') { $Matches[1] } else { exit 1 }" 2^>nul`) do set "QAI_APPBUILDER_VERSION=%%T"
+if not defined QAI_APPBUILDER_VERSION (
+    echo [WARN] Could not derive the qai_appbuilder version from scripts\qairt_release.json; qai_appbuilder not installed.
+    goto :qai_appbuilder_done
+)
 if /i "%HOST_ARCH%"=="x64" goto :qai_appbuilder_x64
-REM --- ARM64 path: install from vendored wheel ---
-if exist "%WHL_QAI_APPBUILDER%" (
-    echo [INFO] Force-installing %WHL_QAI_APPBUILDER% ...
-    uv pip install --reinstall --no-deps "%WHL_QAI_APPBUILDER%"
-    if errorlevel 1 (
-        echo [WARN] Failed to force-install qai_appbuilder wheel.
-    ) else (
-        echo [OK]   qai_appbuilder wheel installed.
-    )
+REM ARM64: qai-appbuilder is a normal PyPI dependency (pyproject.toml: native cp313 win_arm64 wheel, resolved together
+REM with numpy, which it caps at 2.4.4). Here we only verify that the installed version is at least the minimum for the
+REM pinned QAIRT SDK, and install it from PyPI if it is missing or older (e.g. the dependency step above was skipped).
+REM A newer version is accepted and never downgraded.
+"%VENV_DIR%\Scripts\python.exe" -c "import importlib.metadata as m, sys; v=tuple(int(x) for x in m.version('qai_appbuilder').split('.')[:3]); need=tuple(int(x) for x in '%QAI_APPBUILDER_VERSION%'.split('.')); sys.exit(0 if v>=need else 1)" >nul 2>&1
+if not errorlevel 1 (
+    echo [SKIP] qai_appbuilder already installed ^(ARM64, at least %QAI_APPBUILDER_VERSION%^).
+    goto :qai_appbuilder_done
+)
+echo [INFO] Installing qai-appbuilder ^(>=%QAI_APPBUILDER_VERSION%, ARM64, PyPI^)...
+uv pip install "qai-appbuilder>=%QAI_APPBUILDER_VERSION%,<3"
+if errorlevel 1 (
+    echo [WARN] Failed to install qai-appbuilder from PyPI. App Builder inference
+    echo [WARN] will not work until it is installed. Re-run Setup.bat or install manually:
+    echo [WARN]     uv pip install "qai-appbuilder>=%QAI_APPBUILDER_VERSION%,<3"
 ) else (
-    echo [WARN] qai_appbuilder wheel not found: %WHL_QAI_APPBUILDER%
+    echo [OK]   qai_appbuilder installed ^(ARM64, PyPI^).
 )
 goto :qai_appbuilder_done
-
 :qai_appbuilder_x64
 REM --- x64 path: download from GitHub releases if not installed at correct version ---
 set "QAI_AB_X64_WHL_NAME=qai_appbuilder-%QAI_APPBUILDER_VERSION%.1-cp313-cp313-win_amd64.whl"
 set "QAI_AB_X64_WHL_CACHED=%DL_DIR%\%QAI_AB_X64_WHL_NAME%"
 set "QAI_AB_X64_URL=https://github.com/qualcomm/qai-appbuilder/releases/download/v%QAI_APPBUILDER_VERSION%/%QAI_AB_X64_WHL_NAME%"
-REM Check if qai_appbuilder is already installed at the correct version.
-"%VENV_DIR%\Scripts\python.exe" -c "import qai_appbuilder; v=getattr(qai_appbuilder,'__version__',''); exit(0 if v.startswith('%QAI_APPBUILDER_VERSION%') else 1)" >nul 2>&1
+REM Check if qai_appbuilder is already installed at EXACTLY the x64 build (<version>.1). A prefix test on
+REM <version> would also accept the PyPI ARM64EC wheel (<version>), which cannot load on an x64 CPU.
+"%VENV_DIR%\Scripts\python.exe" -c "import importlib.metadata as m, sys; sys.exit(0 if m.version('qai_appbuilder')=='%QAI_APPBUILDER_VERSION%.1' else 1)" >nul 2>&1
 if not errorlevel 1 (
     echo [SKIP] qai_appbuilder %QAI_APPBUILDER_VERSION% already installed ^(x64^).
     goto :qai_appbuilder_done
@@ -953,6 +1010,9 @@ set "QAIRT_ENV_JSON=data\config\qairt_env.json"
 if not exist "%QAIRT_ENV_JSON%" goto :qairt_env_patch_done
 echo.
 echo -- Step 4g: Verify qairt_env.json runtime venv matches %HOST_ARCH% -----------
+REM First align its QAIRT version with scripts\qairt_release.json (a file left over from an
+REM older release would otherwise keep the old SDK in use). Non-fatal, idempotent.
+"%VENV_DIR%\Scripts\python.exe" "scripts\setup\sync_qairt_env_version.py" "%QAIRT_ENV_JSON%" "scripts\qairt_release.json"
 "%VENV_DIR%\Scripts\python.exe" "scripts\setup\patch_qairt_env_arch.py" "%QAIRT_ENV_JSON%" "%HOST_ARCH%"
 if errorlevel 1 (
     echo [WARN] Failed to patch qairt_env.json; model runner may use wrong interpreter.
@@ -965,6 +1025,11 @@ REM ===========================================================================
 
 echo.
 echo -- Step 5: PortableGit -------------------------------------------------------
+if not "%WITH_GIT%"=="1" (
+    echo [SKIP] PortableGit not requested ^(opt-in: pass --git or --full^).
+    echo [INFO] Only adds git + Unix tools to the PATH of exec cmd/PowerShell commands. exec shell='sh' needs the system Git for Windows instead.
+    goto :git_done
+)
 
 set "PORTABLE_GIT_DIR=%LOCALAPPDATA%\QAIModelBuilder\git"
 set "GIT_VERSION=2.54.0"
@@ -1124,6 +1189,11 @@ REM pnpm is enabled via Node's bundled corepack. Idempotent: skips when
 REM node.exe + a pnpm shim are already present.
 echo.
 echo -- Step 5b: Node.js ^(%HOST_ARCH%^) + pnpm -------------------------------------------
+if not "%WITH_FRONTEND%"=="1" (
+    echo [SKIP] Node.js + pnpm not requested ^(opt-in: pass --frontend or --full^).
+    echo [INFO] Only needed to compile the web UI with Build.bat.
+    goto :node_done
+)
 
 set "NODE_VERSION=22.20.0"
 set "NODE_DIR=%LOCALAPPDATA%\QAIModelBuilder\node"
@@ -1342,12 +1412,17 @@ REM "first inference on a fresh machine" case at runtime; this step only
 REM warms the cache so the first inference is fast. Any failure here is
 REM logged as [WARN] and Setup proceeds (overall exit 0).
 REM
-REM Skip with: Setup.bat --no-builder ALSO skips this step? No ??? voice/TTS
-REM models are needed for the base runtime (inference), not the model-builder
-REM environment. So this runs regardless of --no-builder.
+REM OPT-IN (--voice-models / --full): the three archives are large and the
+REM runtime downloads them on first use anyway, so skipping keeps Setup fast.
+REM Independent of --builder.
 REM
 echo.
 echo -- Step 7b: Pre-download voice / TTS model weights --------------------------
+if not "%VOICE_MODELS%"=="1" (
+    echo [SKIP] Voice / TTS weights not requested ^(opt-in: pass --voice-models or --full^).
+    echo [INFO] They are downloaded automatically on first use.
+    goto :predownload_voice_models_done
+)
 call :predownload_voice_models
 :predownload_voice_models_done
 
@@ -1367,7 +1442,7 @@ if "%NO_BUILDER%"=="1" (
     echo.
     echo -- Step 8: QAIRT model-builder env -- [SKIP] --no-builder specified ----------
     echo [INFO] Base runtime is ready. To enable model conversion later, re-run
-    echo [INFO] Setup.bat without --no-builder.
+    echo [INFO] Setup.bat --builder
     goto :builder_done
 )
 call :setup_builder_env
@@ -1402,7 +1477,7 @@ echo  ================================================================
 echo.
 echo      *****   SETUP COMPLETED SUCCESSFULLY!   *****
 echo.
-echo      QAI ModelBuilder is fully installed and ready to use.
+echo      QAI Appbuilder is fully installed and ready to use.
 echo.
 echo  ================================================================
 echo.
@@ -1426,8 +1501,15 @@ echo [INFO] use Console.bat ^(drops you into the activated venv^).
 echo [INFO] ^(Power-user fallback if you prefer manual activation:
 echo [INFO]      call "%VENV_DIR%\Scripts\activate.bat"  ^&^&  qai --help^)
 echo.
-echo [INFO] Model conversion ^(model-builder^) environment was set up in Step 8
-echo [INFO] ^(QAIRT SDK + x64 converter venv + VS build tools + qairt_env.json^).
+if "%NO_BUILDER%"=="1" (
+    echo [INFO] Model conversion ^(model-builder^) environment was NOT installed ^(default^).
+    echo [INFO] Add it later with:  Setup.bat --builder
+) else (
+    echo [INFO] Model conversion ^(model-builder^) environment was set up in Step 8
+    echo [INFO] ^(QAIRT SDK + x64 converter venv + VS build tools + qairt_env.json^).
+)
+echo [INFO] Optional components, off by default: --voice-models  --git  --frontend
+echo [INFO] ^(or --full for everything^). Re-run Setup.bat with them at any time.
 echo.
 REM --- Persist the resolved architecture for sibling launchers ---------------
 REM Written only on the success path so an aborted / half-broken install does
@@ -1449,6 +1531,8 @@ exit /b 0
 echo.
 echo -- Step 0c: Native FileGuard DLLs ^(guard.zip^) ------------------------------
 
+REM The guard.zip release is pinned independently of the qai_appbuilder version: it is not republished on every
+REM release (v2.51.40 has none). Keep in sync with QAI_GUARD_RELEASE_TAG in _setup_env.bat.
 set "GUARD_URL=https://github.com/qualcomm/qai-appbuilder/releases/download/v2.48.40/guard.zip"
 set "GUARD_ZIP=%DL_DIR%\guard.zip"
 set "GUARD_TMP=%DL_DIR%\_guard_tmp"
@@ -1839,14 +1923,39 @@ exit /b 1
 :print_help
 echo.
 echo  QAIModelBuilder - Setup.bat
-echo  Sets up the Python environment ^(uv + ARM64 Python 3.13 venv^), installs
-echo  runtime dependencies, downloads tools ^(PortableGit / QAIRT SDK^), and
-echo  pre-deploys model/TTS data.
+echo  Sets up the Python environment ^(uv + Python 3.13 venv^) and installs the
+echo  runtime dependencies. The DEFAULT install is the fast base runtime ^(run
+echo  pre-built models^). Heavy optional components are opt-in via the flags below.
 echo.
 echo  USAGE:
 echo      Setup.bat [options]
 echo.
 echo  OPTIONS:
+echo      --builder      Also install the QAIRT model-builder environment ^(Step 8:
+echo                     ~2GB SDK download + x64 converter venv + VS build tools^).
+echo                     Needed only to CONVERT models; pre-built models run
+echo                     without it. OFF by default on every architecture.
+echo.
+echo      --voice-models Pre-download the Whisper / Zipformer / MeloTTS weights
+echo                     ^(Step 7b^). Otherwise they are fetched on first use.
+echo.
+echo      --git          Install PortableGit ^(Step 5^): git + Unix tools on the PATH
+echo                     of exec cmd/PowerShell commands. Does not enable shell='sh'
+echo                     ^(that uses the system Git for Windows^).
+echo.
+echo      --frontend     Install portable Node.js + pnpm ^(Step 5b^). Only needed
+echo                     to compile the web UI with Build.bat.
+echo.
+echo      --full         Everything above ^(--builder --voice-models --git
+echo                     --frontend^). This is what the old default installed.
+echo.
+echo      --no-builder   Compatibility flag: the builder is already off by
+echo                     default. Wins over the implication of --full/--desktop.
+echo.
+echo      --with-vendor  ARM64 only: also download the vendor-deps.7z bundle
+echo                     ^(~210MB, aidevhome.com^). OFF by default: every dependency
+echo                     comes from PyPI instead, and no bundle is downloaded.
+echo.
 echo      --dev          Also install the developer / test toolchain:
 echo                     dev extras  ^(ruff, mypy, pytest, import-linter, ...^)
 echo                     e2e extras  ^(playwright, pytest-playwright^)
@@ -1854,20 +1963,14 @@ echo                     + the ~150MB Chromium browser for e2e tests.
 echo                     Default OFF. End users do NOT need this; only
 echo                     contributors who run the test suite should pass it.
 echo.
-echo      --no-builder   Skip Step 8 ^(QAIRT model-builder environment:
-echo                     ~2GB SDK download + x64 converter venv + VS build
-echo                     tools^). The base runtime with pre-built models does
-echo                     NOT need it. Re-run without this flag later to add it.
-echo.
 echo      --desktop      Also install the desktop-shell BUILD toolchain
 echo                     ^(Step 9: Rust toolchain + tauri-cli^) needed to
-echo                     COMPILE Build.bat --desktop. This is for DEVELOPERS
-echo                     only — compiling the Tauri shell from source. Costs
-echo                     ^~600MB rustup download + 5-10min tauri-cli compile.
-echo                     NOT needed to RUN the desktop exe ^(WebView2 is
-echo                     installed unconditionally in Step 10^). Do NOT combine
-echo                     with --no-builder ^(MSVC C++ tools from Step 8.3 are
+echo                     COMPILE Build.bat --desktop. For DEVELOPERS only.
+echo                     Costs ^~600MB rustup download + 5-10min tauri-cli compile.
+echo                     Implies --builder ^(the MSVC C++ tools from Step 8.3 are
 echo                     required to compile tauri-cli's native deps^).
+echo                     NOT needed to RUN the desktop exe ^(WebView2 is
+echo                     installed unconditionally in Step 10^).
 echo.
 echo      --no-pause     Do not pause at the end ^(used when Setup.bat is
 echo                     called from another script^).
@@ -1884,12 +1987,12 @@ echo.
 echo      --help, -h, /? Show this help and exit ^(installs nothing^).
 echo.
 echo  EXAMPLES:
-echo      Setup.bat                     End-user install ^(recommended^).
-echo      Setup.bat --dev               Full developer environment + tests.
-echo      Setup.bat --no-builder        Runtime only, skip model conversion env.
-echo      Setup.bat --desktop           Also install Rust + tauri-cli for
-echo                                    Build.bat --desktop ^(adds ^~10min^).
-echo      Setup.bat --dev --no-builder  Dev tools, but skip the 2GB QAIRT SDK.
+echo      Setup.bat                     Fast base install ^(recommended^).
+echo      Setup.bat --builder           Add the model-conversion environment.
+echo      Setup.bat --frontend          Add Node.js + pnpm so Build.bat works.
+echo      Setup.bat --full              Everything ^(slowest, ~old default^).
+echo      Setup.bat --dev               Add the developer / test toolchain.
+echo      Setup.bat --desktop           Also Rust + tauri-cli ^(implies --builder^).
 echo.
 echo  After setup:  Start.bat ^(run server^)  ^|  qai.bat ^(CLI^)  ^|  Console.bat ^(venv shell^)
 echo.
@@ -2006,9 +2109,9 @@ REM compiling. `cargo install tauri-cli` builds native crates (ring) that need
 REM cl.exe + the CRT/SDK headers. If Step 8 was skipped (--no-builder) or VS is
 REM otherwise absent, fail fast with a clear hint rather than after a long build.
 if "%NO_BUILDER%"=="1" (
-    echo [WARN] --no-builder was passed, so Step 8.3 did NOT install the MSVC C++
-    echo [WARN] toolchain. tauri-cli's native deps ^(ring^) cannot compile without
-    echo [WARN] it. Re-run WITHOUT --no-builder ^(keep --desktop^) to install both.
+    echo [WARN] --no-builder was passed together with --desktop, so Step 8.3 did NOT
+    echo [WARN] install the MSVC C++ toolchain. tauri-cli's native deps ^(ring^) cannot
+    echo [WARN] compile without it. Re-run WITHOUT --no-builder ^(keep --desktop^).
     exit /b 0
 )
 
@@ -2466,7 +2569,7 @@ echo  +----------------------------------------------------------+
 echo  ^|   Step 8: QAIRT model-builder environment                ^|
 echo  +----------------------------------------------------------+
 
-set "VENV_310_DIR=%LOCALAPPDATA%\QAIModelBuilder\envs\.venv_x64_310"
+set "VENV_310_DIR=%ROOT_DIR%envs\.venv_x64_310"
 set "SETUP_HELPER=scripts\setup\setup_qairt_env.py"
 set "ARIA2C_EXE=data\bin\aria2c\aria2c.exe"
 
@@ -2539,6 +2642,14 @@ if exist "%QAIRT_SDK_ROOT%\bin\aarch64-windows-msvc\qnn-context-binary-generator
 echo.
 echo -- Step 8.1: x86_64 Python 3.10 venv ^(for model conversion^) ---
 call :sb_install_venv_310
+if errorlevel 1 (
+    echo.
+    echo [ERROR] Step 8.1 failed: the x86_64 Python 3.10 converter venv ^(.venv_x64_310^)
+    echo [ERROR] could not be created ^(see the messages above^). Model conversion cannot
+    echo [ERROR] work without it, so Setup is stopping here instead of continuing.
+    echo [ERROR] Fix the cause shown above, then re-run: Setup.bat --builder
+    exit /b 1
+)
 echo.
 echo -- Step 8.2: QAIRT SDK %QAIRT_VERSION% ------------------------
 call :sb_install_qairt_sdk
@@ -2571,16 +2682,19 @@ if exist "%QAIRT_CHECK_DEP%" (
 )
 echo.
 echo -- Step 8.5a: x64 converter deps ^(into .venv_x64_310^) ----------
+REM _SB_DEPS_OK=0 when a dependency step or the verifier failed: Step 8.7 must not then claim READY.
+set "_SB_DEPS_OK=1"
 if exist "%VENV_310_DIR%\Scripts\python.exe" (
     "%VENV_310_DIR%\Scripts\python.exe" "%SETUP_HELPER%" --install-python-deps
-    if errorlevel 1 echo [WARN] Some x64 converter deps failed to install.
+    if errorlevel 1 ( echo [WARN] Some x64 converter deps failed to install. & set "_SB_DEPS_OK=0" )
 ) else (
     echo [WARN] .venv_x64_310 missing; skipping x64 converter deps.
+    set "_SB_DEPS_OK=0"
 )
 echo.
 echo -- Step 8.5b: Inference deps + Pack deps ^(%HOST_ARCH%^) ----------------
 "%VENV_DIR%\Scripts\python.exe" "%SETUP_HELPER%" --install-inference-deps --host-arch "%HOST_ARCH%"
-if errorlevel 1 echo [WARN] Some inference deps failed to install.
+if errorlevel 1 ( echo [WARN] Some inference deps failed to install. & set "_SB_DEPS_OK=0" )
 echo.
 echo -- Step 8.6: Generate data\config\qairt_env.json --------------
 "%VENV_DIR%\Scripts\python.exe" "%SETUP_HELPER%" --gen-config --sdk-root "%QAIRT_SDK_ROOT%" --host-arch "%HOST_ARCH%"
@@ -2594,6 +2708,7 @@ if errorlevel 1 (
 echo.
 echo -- Step 8.7: Verify model-builder environment -----------------
 "%VENV_DIR%\Scripts\python.exe" "%SETUP_HELPER%" --verify --sdk-root "%QAIRT_SDK_ROOT%" --host-arch "%HOST_ARCH%"
+if errorlevel 1 set "_SB_DEPS_OK=0"
 REM State-Truth-First: report the REAL readiness of the model-conversion
 REM environment instead of unconditionally claiming success. The QAIRT SDK
 REM (~2GB) and qairt_env.json are both required to run the conversion pipeline;
@@ -2603,12 +2718,13 @@ REM obscure runtime error in the model-builder skill.
 set "_MB_READY=1"
 if not exist "data\config\qairt_env.json" set "_MB_READY=0"
 if not exist "%QAIRT_SDK_ROOT%\bin\aarch64-windows-msvc\qnn-context-binary-generator.exe" set "_MB_READY=0"
+if "%_SB_DEPS_OK%"=="0" set "_MB_READY=0"
 if "%_MB_READY%"=="1" (
     echo [OK]   QAIRT model-builder environment is READY ^(conversion pipeline usable^).
 ) else (
     echo [WARN] QAIRT model-builder environment is INCOMPLETE.
     echo [WARN]   - Model CONVERSION ^(custom ONNX -^> NPU .bin^) needs the QAIRT SDK
-    echo [WARN]     + data\config\qairt_env.json; one or both are missing above.
+    echo [WARN]     + data\config\qairt_env.json + its Python packages; something is missing above.
     echo [WARN]   - Re-run Setup.bat ^(without --no-builder^) to finish; the SDK
     echo [WARN]     download supports resume, so re-running continues where it stopped.
     echo [WARN]   - NOTE: running pre-built models for INFERENCE does NOT need this
@@ -2639,8 +2755,8 @@ REM --no-bin / --no-registry: same rationale as Step 2 (we use venv_310's
 REM python.exe directly; no shim or registry registration needed).
 uv python install --no-bin --no-registry cpython-3.10-windows-x86_64
 if errorlevel 1 (
-    echo [WARN] Failed to install x86_64 Python 3.10 ^(converter env unavailable^).
-    exit /b 0
+    echo [ERROR] Failed to install x86_64 Python 3.10 via uv ^(converter env unavailable^).
+    exit /b 1
 )
 REM WDAC/code-integrity fallback for the 3.10 converter interpreter, mirroring
 REM Step 2b for 3.13. The x86_64 pbs 3.10 DLL is blocked by the same enforced
@@ -2671,8 +2787,10 @@ if errorlevel 1 (
             echo [WARN] uv venv reported an error, but a usable .venv_x64_310 exists. Continuing...
             exit /b 0
         )
-        echo [WARN] Failed to create .venv_x64_310.
-        exit /b 0
+        echo [ERROR] Failed to create .venv_x64_310 ^(uv venv exited non-zero^).
+        echo [ERROR] If the log above mentions a certificate error ^(UnknownIssuer^), set
+        echo [ERROR] UV_SYSTEM_CERTS=1 and UV_NATIVE_TLS=1 and re-run Setup.bat --builder.
+        exit /b 1
     )
 )
 REM Redirect bytecode caches out of the source tree for this venv too.

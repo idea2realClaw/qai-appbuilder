@@ -170,6 +170,7 @@ from qai.security.infrastructure.skill_injection_scanner import (
 )
 
 from ._reboot_scheduler import SecurityRebootSignalAdapter
+from ._user_extensions_di import extension_skill_roots
 
 if TYPE_CHECKING:  # pragma: no cover
     from .di import Container
@@ -1021,11 +1022,10 @@ def build_security_services(container: Container) -> SecurityServices:
             # leave never-configured skills with no mode and the two surfaces
             # would disagree.
             #
-            # ``npu_optimized=True``: report the PERSISTED operator intent.
-            # The NPU gate is enforced at WRITE time by
-            # ``SetSkillModeUseCase`` (a non-NPU skill can never have
-            # ``local``/``both`` persisted), so passing ``False`` here would
-            # silently rewrite a stored mode into ``cloud`` for display only.
+            # ``npu_optimized=True``: preserve the PERSISTED operator intent.
+            # The resolver retains this parameter for caller compatibility and
+            # the UI optimization marker, but runtime context-size checks—not
+            # this display path—decide whether a local skill fits the model.
             try:
                 resolved = _resolve_mode(
                     overrides.get(skill_id), True, skill_id
@@ -1040,6 +1040,9 @@ def build_security_services(container: Container) -> SecurityServices:
         runtime_state=security_runtime_state,
         repo_root=container.repo_root,
         skill_mode_provider=_skill_mode_provider,
+        # User-extension skills also appear on the Security > Skill panel, so
+        # it lists the same skills as the Skills page (read per request).
+        extra_skill_roots=lambda: extension_skill_roots(container),
     )
     get_skill_policy = GetSkillPolicyUseCase(
         registry=skill_capability_registry,

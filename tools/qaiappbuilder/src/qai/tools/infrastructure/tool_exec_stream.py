@@ -34,12 +34,14 @@ import asyncio
 import codecs
 import enum
 import logging
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from qai.platform.process import (
     best_effort_tree_kill,
+    create_subprocess_for_argv,
     no_window_creationflags,
     terminate_process_tree,
 )
@@ -293,8 +295,13 @@ async def _stream_impl(
         # No intermediate OS shell: the argv came from ``_select_shell`` and
         # already names the interpreter explicitly, so a multi-line payload
         # reaches that interpreter with its real newlines intact.
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
+        # ``create_subprocess_for_argv`` == ``create_subprocess_exec(*argv)`` except a
+        # quote-bearing ``cmd /c`` call, whose quotes list2cmdline would corrupt.
+        proc = await create_subprocess_for_argv(
+            argv,
+            # EOF on stdin: an inherited open pipe made ``node --check -`` and
+            # friends wait forever for input nobody can provide.
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
@@ -302,10 +309,15 @@ async def _stream_impl(
             # Windows: don't flash a console window for the child (no-op on
             # POSIX). stdout/stderr are still captured via the pipes above.
             creationflags=no_window_creationflags(),
+            # POSIX: lead a new session / process group so Stop / timeout can
+            # kill the whole subtree (``bash -c "python x.py"``), not just the
+            # shell. See ``qai.platform.process.tree_kill``.
+            start_new_session=sys.platform != "win32",
         )
     else:
         proc = await asyncio.create_subprocess_shell(
             command,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
@@ -313,6 +325,10 @@ async def _stream_impl(
             # Windows: don't flash a console window for the child (no-op on
             # POSIX). stdout/stderr are still captured via the pipes above.
             creationflags=no_window_creationflags(),
+            # POSIX: lead a new session / process group so Stop / timeout can
+            # kill the whole subtree (``bash -c "python x.py"``), not just the
+            # shell. See ``qai.platform.process.tree_kill``.
+            start_new_session=sys.platform != "win32",
         )
 
     # M5 (chat path): notify the outer bridge about the fresh proc IMMEDIATELY

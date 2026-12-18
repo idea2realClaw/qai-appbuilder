@@ -11,6 +11,18 @@
 
 #include "context_base.h"
 
+#include <atomic>
+
+class TargetWeightsLoadError : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
+
+bool LlamaCppHasHtpDevice();
+
+void EnsureGgmlBackendsLoaded();
+
 class LLAMACppBuilder : public ContextBase
 {
 public:
@@ -27,17 +39,36 @@ public:
 
     json HandleProfile() override;
 
-    // Fix: 实现 SetParams，使 Fix 1 的 available_output 计算对 GGUF 后端生效
     int SetParams(const std::string &key, const std::string &value) override;
 
-    // Fix: 报告是否因输出 token 限制而停止生成
     bool was_stopped_by_output_limit() const override { return stopped_by_output_limit_; }
+
+    bool was_stopped_by_repeat_guard() const override { return stopped_by_repeat_guard_; }
+
+    json GetLastQueryTraceMetrics() const override;
+
+    static void SetPrefixCacheEnabled(bool enabled);
+
+    static void SetDegenerateRepeatGuardEnabled(bool enabled);
+
+    static void SetDegenerateRepeatGuardMaxPeriod(int max_period);
+
+    static void SetDegenerateRepeatGuardMinSpanBytes(int min_span_bytes);
+
+    static void SetPrefixHeadCheckpoints(int n, bool from_config);
+
+    static bool ApplyPlannedHeadCheckpoints(int n);
+
+    bool UsesCrossRequestPrefixCache() const override;
+
+    void ClearConversationState() override;
 
 private:
     class Impl;
 
     Impl *impl_;
-    bool stopped_by_output_limit_ = false;
+    std::atomic<bool> stopped_by_output_limit_{false};
+    std::atomic<bool> stopped_by_repeat_guard_{false};
 };
 
-#endif //LLAMA_CPP_H
+#endif

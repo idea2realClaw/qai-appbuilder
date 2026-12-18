@@ -1,20 +1,20 @@
 ## Contents
 
-- [Build QAI AppBuilder for WoS device](#build-qai-appbuilder-for-wos-device)
-  - [Build QAI AppBuilder from source with Visual Studio 2022 on WoS device](#build-qai-appbuilder-from-source-with-visual-studio-2022-on-wos-device)
-- [Build QAI AppBuilder for Linux](#build-qai-appbuilder-for-linux)
+- [Build QAI Appbuilder for WoS device](#build-qai-appbuilder-for-wos-device)
+  - [Build QAI Appbuilder from source with Visual Studio 2022 on WoS device](#build-qai-appbuilder-from-source-with-visual-studio-2022-on-wos-device)
+- [Build QAI Appbuilder for Linux](#build-qai-appbuilder-for-linux)
   - [Download QNN SDK](#download-qnn-sdk)
   - [Set Environment Variables](#set-environment-variables)
   - [Install Python Dependencies](#install-python-dependencies)
-  - [Build QAI AppBuilder Python and C/C++ Libraries](#build-qai-appbuilder-python-and-cc-libraries)
-  - [Install QAI AppBuilder Wheel Package](#install-qai-appbuilder-wheel-package)
-- [Build QAI AppBuilder for android](#build-qai-appbuilder-for-android)
-  - [Download QAI AppBuilder source codes](#download-qai-appbuilder-source-codes)
-  - [Set PATH and run make.exe to build QAI AppBuilder](#set-path-and-run-makeexe-to-build-qai-appbuilder)
+  - [Build QAI Appbuilder Python and C/C++ Libraries](#build-qai-appbuilder-python-and-cc-libraries)
+  - [Install QAI Appbuilder Wheel Package](#install-qai-appbuilder-wheel-package)
+- [Build QAI Appbuilder for android](#build-qai-appbuilder-for-android)
+  - [Download QAI Appbuilder source codes](#download-qai-appbuilder-source-codes)
+  - [Set PATH and run make.exe to build QAI Appbuilder](#set-path-and-run-makeexe-to-build-qai-appbuilder)
   - [Debug issues about AppBuilder](#debug-issues-about-appbuilder)
 
-## Build QAI AppBuilder for WoS device
-### Build QAI AppBuilder from source with Visual Studio 2022 on WoS device:<br>
+## Build QAI Appbuilder for WoS device
+### Build QAI Appbuilder from source with Visual Studio 2022 on WoS device:<br>
 - Install Qualcomm® AI Runtime SDK:
   - https://softwarecenter.qualcomm.com/#/catalog/item/Qualcomm_AI_Runtime_SDK
 - Update the Genie library for using AMD64 Python on WoS device
@@ -48,13 +48,20 @@ Set QNN_SDK_ROOT=C:\Qualcomm\AIStack\QAIRT\2.48.40.260702\
 cd qai-appbuilder
 *Note: Make sure to build in the regular Windows Command Prompt — not in the 'ARM64 Native Tools Command Prompt for VS 2022' and not in the 'Power Shell' window.* <br>
      set QNN_SDK_ROOT=C:/Qualcomm/AIStack/QAIRT/2.48.40.260702/
+
+     set QAI_TOOLCHAINS=aarch64-windows-msvc (For ARM64 Windows Python) 
+     [or] 
+     set QAI_TOOLCHAINS=arm64x-windows-msvc (For AMD(X64) Windows on Snapdragon Python)
+     [or] 
+     set QAI_TOOLCHAINS=x86_64-windows-msvc  (For x86_64 Windows PC)
+
      python -m build -w
 
 # Install the extension:
 pip install --force-reinstall dist\qai_appbuilder-2.48.40-cp312-cp312-win_amd64.whl
 ```
 
-## Build QAI AppBuilder for Linux
+## Build QAI Appbuilder for Linux
 **Clone the repository with submodules:**
 
 ```bash
@@ -90,6 +97,70 @@ export QNN_SDK_ROOT=<path_to_v2.40.0.251030>
 export QAI_TOOLCHAINS=aarch64-oe-linux-gcc11.2
 ```
 
+### Build with direct TFLite support (Linux ARM64 QNN or Windows CPU)
+
+TFLite support is disabled by default. Linux ARM64 uses the matching QAIRT QNN delegate; Windows uses the TFLite CPU interpreter without QNN dependencies. Both paths require a redistributable TFLite C API SDK.
+
+```bash
+export QNN_SDK_ROOT=<path-to-qairt>
+export TFLITE_ROOT=<path-to-tflite-sdk>
+export QAI_TOOLCHAINS=aarch64-oe-linux-gcc11.2
+export APPBUILDER_ENABLE_TFLITE=ON
+python -m build -w
+```
+
+`TFLITE_ROOT` must contain `include/tensorflow/lite/c/c_api.h` and a C API library under `lib/` named `libtensorflowlite_c.so` or `libtflite_c.so`. The QNN SDK must contain `include/QNN/TFLiteDelegate/QnnTFLiteDelegate.h` and `lib/aarch64-oe-linux-gcc11.2/libQnnTFLiteDelegate.so`. The resulting wheel places these direct runtime libraries under `qai_appbuilder/libs/`; inspect them with:
+
+```bash
+unzip -l dist/qai_appbuilder-*.whl | grep -E 'tensorflowlite|tflite|QnnTFLiteDelegate'
+```
+
+The Windows CPU build uses a separate feature gate:
+
+```powershell
+$env:TFLITE_ROOT = "C:/path/to/tflite-sdk"
+$env:APPBUILDER_ENABLE_TFLITE_CPU = "ON"
+python -m build -w
+```
+
+The Windows SDK must provide `include/tensorflow/lite/c/c_api.h`, a `tensorflowlite_c.lib` or `tflite_c.lib` import library under `lib/`, and the matching `tensorflowlite_c.dll` or `tflite_c.dll` under `bin/` or `lib/`. The wheel contains the CPU runtime DLL under `qai_appbuilder/libs/` and does not package `libQnnTFLiteDelegate.so`. `APPBUILDER_ENABLE_TFLITE` and `APPBUILDER_ENABLE_TFLITE_CPU` are mutually exclusive. Do not enable either option unless the runtime artifacts are licensed for redistribution.
+
+#### Direct TFLite runtime limitations
+
+Direct `.tflite` contexts expose a single interpreter graph. Pass only `graphIndex=0` (or omit it) to `QNNContext.Inference()` and metadata getters such as `getInputShapes()`; non-zero graph indices raise an error and multi-graph selection is not supported for `.tflite` models.
+
+`getProfilingEvent()` returns `0` for direct `.tflite` contexts because this path does not expose QNN profiling events. Do not interpret `0` as a measured profiling result.
+
+### Build with direct ExecuTorch support (Linux and Android arm64)
+
+ExecuTorch support is disabled by default and consumes a prebuilt ExecuTorch C++ SDK selected with `EXECUTORCH_ROOT`. The SDK must match the target platform: use a Linux SDK for Linux builds and an Android arm64-v8a SDK for Android NDK builds. Static single-method `.pte` programs with tensor-only `forward` inputs and outputs are supported.
+
+```bash
+export EXECUTORCH_ROOT=<path-to-executorch-sdk>
+export APPBUILDER_ENABLE_EXECUTORCH=ON
+# Optional Qualcomm backend. The .pte must have been lowered for QNN.
+export QNN_SDK_ROOT=<path-to-qairt>
+export APPBUILDER_ENABLE_EXECUTORCH_QNN=ON
+python -m build -w
+```
+
+`EXECUTORCH_ROOT` must contain `extension/module/module.h`, `extension/tensor/tensor_ptr.h`, the `extension_module` and `executorch` runtime libraries. An XNNPACK backend library (`executorch_backend_xnnpack` or `xnnpack_backend`) is linked when the SDK provides one; CPU-only builds do not require it. QNN builds additionally require `backends/qualcomm/runtime/QnnExecuTorch.h`, `QNN_SDK_ROOT`, and the ExecuTorch Qualcomm backend library. Runtime shared libraries are copied under `qai_appbuilder/libs/` when present. Do not redistribute ExecuTorch, XNNPACK, QNN, or QAIRT artifacts unless their licenses permit it.
+
+For Android, pass the Android SDK root to `make/Android.mk` and keep `.pte` assets uncompressed when they are memory mapped:
+
+```bash
+ndk-build EXECUTORCH_ROOT=<android-arm64-executorch-sdk> \
+    EXECUTORCH_ENABLE_XNNPACK=1 EXECUTORCH_ENABLE_QNN=1 APP_ABI=arm64-v8a
+```
+
+```kotlin
+androidResources {
+    noCompress.add("pte")
+}
+```
+
+Both CPU/XNNPACK and Qualcomm programs report their provider mode through `QNNContext.getProviderMode()`. Performance profiles, asynchronous execution, QNN-only device options, dynamic tensor dimensions, and non-`forward` methods are rejected for `.pte` models in this initial integration.
+
 ### Install Python Dependencies
 
 Upgrade build tooling and install required Python packages:
@@ -103,16 +174,16 @@ sudo apt install -y cmake build-essential python3.12-dev
 pip install wheel==0.45.1 setuptools==80.9.0 pybind11==2.13.6 build==1.4.0
 ```
 
-### Build QAI AppBuilder Python and C/C++ Libraries
+### Build QAI Appbuilder Python and C/C++ Libraries
 
-Build the QAI AppBuilder libraries from the project root directory.
+Build the QAI Appbuilder libraries from the project root directory.
 ```bash
 python -m build -w
 ```
 
 > **Note:** The build process may take several minutes. The output wheel file will be created in the `dist/` directory.
 
-### Install QAI AppBuilder Wheel Package
+### Install QAI Appbuilder Wheel Package
 
 Install the built wheel package:
 
@@ -124,20 +195,20 @@ python -m pip install dist/qai_appbuilder-*.whl
 
 **Verify Installation:**
 ```bash
-python -c "import qai_appbuilder; print('QAI AppBuilder installed successfully')"
+python -c "import qai_appbuilder; print('QAI Appbuilder installed successfully')"
 ```
 
-> **Note:** QAI AppBuilder provides multiple examples of AI applications developed using Python, covering scenarios such as image super-resolution, object detection, and image classification. Refer to (samples/linux/README.md)
+> **Note:** QAI Appbuilder provides multiple examples of AI applications developed using Python, covering scenarios such as image super-resolution, object detection, and image classification. Refer to (samples/linux/README.md)
 
-## Build QAI AppBuilder for android
+## Build QAI Appbuilder for android
 
-### Download QAI AppBuilder source codes:
+### Download QAI Appbuilder source codes:
 Run below command in Windows terminal:
 ```
 git clone https://github.com/qualcomm/qai-appbuilder.git --recursive
 ```
 
-### Set PATH and run make.exe to build QAI AppBuilder
+### Set PATH and run make.exe to build QAI Appbuilder
 • Download [android ndk](https://dl.google.com/android/repository/android-ndk-r26d-windows.zip).<br>
 • Run following commands in Windows terminal:
 ```

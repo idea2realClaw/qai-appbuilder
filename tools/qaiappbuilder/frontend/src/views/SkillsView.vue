@@ -133,14 +133,8 @@ function hasIconUrl(skill: Skill): boolean {
   return !!skill.icon && /^\/?api\/|^https?:|^\//.test(skill.icon);
 }
 
-/** local / both modes require NPU optimization (V1 SkillManager rule). */
-function modeDisabled(
-  skill: Skill,
-  mode: "off" | "cloud" | "local" | "both",
-): boolean {
-  if (mode === "local" || mode === "both") return !skill.npu_optimized;
-  return false;
-}
+// `npu_optimized` remains an NPU badge/filter signal; runtime context sizing
+// now decides whether local-capable modes can run instead of an author marker.
 
 function handleSetMode(
   skillId: string,
@@ -330,6 +324,12 @@ onMounted(() => {
                 v-if="skill.npu_optimized"
                 class="npu-badge"
               >🔷 NPU</span>
+              <span
+                v-if="skill.source?.startsWith('extension:')"
+                class="skill-source-badge"
+                data-testid="skill-source-badge"
+                :title="t('skills.fromExtensionHint')"
+              >{{ t("skills.fromExtension", { name: skill.source.slice("extension:".length) }) }}</span>
             </div>
             <div class="skill-card-id">
               {{ skill.id }}
@@ -365,7 +365,7 @@ onMounted(() => {
         <!-- Separator -->
         <hr class="skill-card-divider" />
 
-        <!-- Mode selector: 4 pill buttons (V1: off / cloud / local-NPU / both) -->
+        <!-- Mode selector: 4 pill buttons (off / cloud / local / both) -->
         <div class="skill-mode-selector">
           <button
             type="button"
@@ -390,8 +390,8 @@ onMounted(() => {
           <button
             type="button"
             class="mode-btn mode-local"
-            :class="{ active: effectiveMode(skill) === 'local', 'mode-btn-disabled': modeDisabled(skill, 'local') }"
-            :title="modeDisabled(skill, 'local') ? t('skills.npuDisabledHint') : t('skills.btnLocalTitle')"
+            :class="{ active: effectiveMode(skill) === 'local' }"
+            :title="t('skills.btnLocalTitle')"
             @click="handleSetMode(skill.id, 'local')"
           >
             <span class="mode-btn-icon">⬡</span>
@@ -400,8 +400,8 @@ onMounted(() => {
           <button
             type="button"
             class="mode-btn mode-both"
-            :class="{ active: effectiveMode(skill) === 'both', 'mode-btn-disabled': modeDisabled(skill, 'both') }"
-            :title="modeDisabled(skill, 'both') ? t('skills.npuDisabledHint') : t('skills.btnBothTitle')"
+            :class="{ active: effectiveMode(skill) === 'both' }"
+            :title="t('skills.btnBothTitle')"
             @click="handleSetMode(skill.id, 'both')"
           >
             <span class="mode-btn-icon">⚡</span>
@@ -435,6 +435,15 @@ onMounted(() => {
 </template>
 
 <style>
+.skill-source-badge {
+  margin-left: var(--space-2);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm, 4px);
+  color: var(--accent);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
 /* Skills-specific styles not covered by global settings.css.
    The skill card / mode-selector / npu-badge / tag / divider / path styles
    all live in styles/common/settings.css (full V1 parity) and are reused

@@ -21,15 +21,20 @@
  * This composable owns NO state — it just wires the existing store + transport
  * + commands singletons. Safe to call from multiple component setups.
  */
+import { useI18n } from "vue-i18n";
+import { useToast } from "@/composables/useToast";
 import { useChatTabsStore } from "@/stores/chatTabs";
 import { useChatTransports } from "@/composables/chat/useChatTransports";
 import { useChatCommands } from "@/composables/chat/useChatCommands";
 import { decideExternalSubmitAction } from "@/composables/chat/usePendingChatSubmit";
+import { ensureLocalModelReady } from "@/composables/chat/ensureLocalModelReady";
 import { useCloudModelStatus } from "@/composables/useCloudModelStatus";
 
 export function useChatTurnSubmit(): {
   submitToTab: (id: string, prompt: string) => Promise<void>;
 } {
+  const { t } = useI18n();
+  const toast = useToast();
   const store = useChatTabsStore();
   const { getTransport } = useChatTransports();
   const chatCommands = useChatCommands();
@@ -39,12 +44,21 @@ export function useChatTurnSubmit(): {
    * Submit a prompt to a SPECIFIC tab (by id), independent of which tab is
    * currently active. Mirrors the former `ChatView.submitToTab`.
    */
-  async function submitToTab(id: string, prompt: string): Promise<void> {
+  async function submitToTab(
+    id: string,
+    prompt: string,
+    /** The text is an extension command's own `prompt`: send it as is, even if it starts with `/`. */
+    fromCommand = false,
+  ): Promise<void> {
     // Slash-command interception (V1 useChat.js:1566-1928). A recognized
     // command is handled entirely on the front end and NEVER sent to the
     // model. Unknown slash tokens fall through to a normal turn.
-    if (chatCommands.isCommand(prompt)) {
-      const handled = await chatCommands.executeCommand(prompt);
+    // A command's answer is never run as a command again (no loop between two commands).
+    if (!fromCommand && chatCommands.isCommand(prompt)) {
+      const handled = await chatCommands.executeCommand(
+        prompt,
+        (text) => void submitToTab(id, text, true),
+      );
       if (handled) {
         return;
       }
@@ -102,6 +116,56 @@ export function useChatTurnSubmit(): {
     if (messageId === null) {
       // tab not in idle → no-op (callers guard against this; defensive).
       return;
+    }
+    // Selecting a local model never starts GenieAPIService; it is started here,
+    // when the turn is actually sent. The tab is already `streaming`, so the
+    // user sees the turn in progress while the service comes up.
+    if (modelId.startsWith("local::")) {
+      const localName = modelId.slice("local::".length);
+      // Popup only when the service really has to be started / the model
+      // loaded; an already-ready model sends silently.
+      let startingToast = "";
+      let started = false;
+      let ready: Awaited<ReturnType<typeof ensureLocalModelReady>>;
+      try {
+        ready = await ensureLocalModelReady(localName, {
+          onStarting: () => {
+            started = true;
+            startingToast = toast.push({
+              kind: "info",
+              message: t("models.startingModel", { name: localName }),
+              timeoutMs: 0,
+            });
+          },
+        });
+      } finally {
+        if (startingToast !== "") toast.dismiss(startingToast);
+      }
+      if (started) {
+        if (ready.ok) {
+          toast.success(t("models.modelReady", { name: localName }));
+        } else {
+          toast.error(
+            `${t("models.startFailed")}${ready.message ? `: ${ready.message}` : ""}`,
+          );
+        }
+      }
+      const statusNow = store.tabs.find((tab) => tab.id === id)?.status;
+      if (statusNow === "aborting") {
+        store.confirmAbort(id);
+        return;
+      }
+      if (statusNow !== "streaming") {
+        return;
+      }
+      if (!ready.ok) {
+        store.recordError(id, {
+          type: "service",
+          code: "local_model_start_failed",
+          message: ready.message ?? "GenieAPIService failed to start",
+        });
+        return;
+      }
     }
     const transport = getTransport(id);
     try {

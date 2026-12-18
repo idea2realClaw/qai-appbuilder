@@ -17,6 +17,8 @@
 // =============================================================================
 
 const skills = {
+  fromExtension: "擴充：{name}",
+  fromExtensionHint: "由擴充提供；解除安裝或停用該擴充後消失。",
   btnBoth: "雙模",
   btnBothTitle: "雲端 + NPU 同時",
   btnCloud: "雲端",
@@ -47,7 +49,6 @@ const skills = {
   modeResultOff: "已停用",
   noSkills: "未找到技能",
   noSkillsHint: "建立 skills/ 目錄並新增 SKILL.md 檔案即可開始使用。",
-  npuDisabledHint: "需要在 SKILL.md 的 tags 行末尾加「.」才能啟用本機模型",
   npuOptimized: "NPU 最佳化",
   reloadFailed: "重新載入失敗: ",
   reloaded: "Skills 已重新載入",

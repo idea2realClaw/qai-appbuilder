@@ -1,7 +1,7 @@
 //==============================================================================
 //
 // Copyright (c) 2023, Qualcomm Innovation Center, Inc. All rights reserved.
-// 
+//
 // SPDX-License-Identifier: BSD-3-Clause
 //
 //==============================================================================
@@ -23,30 +23,33 @@ ShareMemory::~ShareMemory() {
 }
 
 QNNContext::QNNContext(const std::string& model_name,
-                       const std::string& model_path, const std::string& backend_lib_path, const std::string& system_lib_path, 
+                       const std::string& model_path, const std::string& backend_lib_path, const std::string& system_lib_path,
                        bool async, const std::string& input_data_type, const std::string& output_data_type, uint32_t deviceID, std::string coreIdsStr, const std::vector<std::string>& enable_graphs) {
     m_model_name = model_name;
 
+    dropInputMeta(model_name);  // a re-created model may have new metadata
     g_LibAppBuilder.ModelInitialize(model_name, model_path, backend_lib_path, system_lib_path, async, input_data_type, output_data_type, deviceID, coreIdsStr, enable_graphs);
 }
 
 QNNContext::QNNContext(const std::string& model_name, const std::string& proc_name,
-                       const std::string& model_path, const std::string& backend_lib_path, const std::string& system_lib_path, 
+                       const std::string& model_path, const std::string& backend_lib_path, const std::string& system_lib_path,
                        bool async, const std::string& input_data_type, const std::string& output_data_type, uint32_t deviceID, std::string coreIdsStr) {
     m_model_name = model_name;
     m_proc_name = proc_name;
 
+    dropNativeInputMeta_P(model_name, proc_name);  // a re-created model/proc pair may have new metadata
     g_LibAppBuilder.ModelInitialize(model_name, proc_name, model_path, backend_lib_path, system_lib_path, async, input_data_type, output_data_type, deviceID, coreIdsStr);
 }
 
 QNNContext::QNNContext(const std::string& model_name,
-                       const std::string& model_path, const std::string& backend_lib_path, 
-                       const std::string& system_lib_path, const std::vector<LoraAdapter>& lora_adapters, 
+                       const std::string& model_path, const std::string& backend_lib_path,
+                       const std::string& system_lib_path, const std::vector<LoraAdapter>& lora_adapters,
                        bool async, const std::string& input_data_type, const std::string& output_data_type, uint32_t deviceID, std::string coreIdsStr, const std::vector<std::string>& enable_graphs) {
 
     m_model_name = model_name;
     m_lora_adapters = lora_adapters;
 
+    dropInputMeta(model_name);  // a re-created model may have new metadata
     g_LibAppBuilder.ModelInitialize(model_name, model_path, backend_lib_path, system_lib_path, m_lora_adapters, async, input_data_type, output_data_type, deviceID, coreIdsStr, enable_graphs);
 }
 
@@ -119,14 +122,17 @@ uint64_t QNNContext::getProfilingEvent(uint32_t eventType){
 }
 
 QNNContext::~QNNContext() {
-    if (m_proc_name.empty())
+    if (m_proc_name.empty()) {
+        dropInputMeta(m_model_name);
         g_LibAppBuilder.ModelDestroy(m_model_name);
-    else
+    } else {
+        dropNativeInputMeta_P(m_model_name, m_proc_name);
         g_LibAppBuilder.ModelDestroy(m_model_name, m_proc_name);
+    }
 }
 
 
-std::vector<py::array> 
+std::vector<py::array>
 QNNContext::Inference(const std::vector<py::array>& input, const std::string& perf_profile, size_t graphIndex, const std::string& input_data_type, const std::string& output_data_type) {
     return inference(m_model_name, input, perf_profile, graphIndex, input_data_type, output_data_type);
 }
@@ -145,6 +151,13 @@ QNNContext::InferenceAsync(const ShareMemory& share_memory, const std::vector<py
     std::vector<py::array> keepAlive;
     const bool floatMode = isFloat32Request(input_data_type);
 
+    // NATIVE mode: model input metadata (cached per model/proc) to validate input dtype/size. The Svc
+    // metadata describes graph 0 only, so the inputs of other graphs are not validated.
+    NativeInputMetaPtr inMeta = noInputMeta();
+    if (!floatMode) {
+        inMeta = getProcInputMeta(m_model_name, m_proc_name, graphIndex);
+    }
+
     for (auto i = 0; i < (int)input.size(); i++) {
         if (floatMode) {
             py::array_t<float, py::array::c_style | py::array::forcecast> farr(input[i]);
@@ -155,6 +168,7 @@ QNNContext::InferenceAsync(const ShareMemory& share_memory, const std::vector<py
         } else {
             py::array carr = py::array::ensure(input[i], py::array::c_style);
             if (!carr) throw std::runtime_error("Failed to ensure contiguous input array");
+            validateNativeInput(m_model_name, static_cast<size_t>(i), carr, inMeta->dtypes, inMeta->shapes);
             py::buffer_info buf = carr.request();
             keepAlive.push_back(carr);
             inputBuffers.push_back(reinterpret_cast<uint8_t*>(buf.ptr));
@@ -200,7 +214,7 @@ QNNContext::InferenceWait(const std::string& request_id, const ShareMemory& shar
     for (size_t i = 0; i < outputBuffers.size(); i++) {
         std::string dtypeStr = (i < outDtypes.size()) ? outDtypes[i] : std::string("uint8");
         const std::vector<size_t> shape = (i < outShapes.size()) ? outShapes[i] : std::vector<size_t>{};
-        py::dtype dt = inferOutputNumpyDtype((i < outputSize.size()) ? outputSize[i] : 0, shape, dtypeStr);
+        py::dtype dt = inferOutputNumpyDtype((i < outputSize.size()) ? outputSize[i] : 0, shape, dtypeStr, floatOutMode);
 
         size_t elemCount = 0;
         if (!shape.empty()) {
@@ -278,9 +292,70 @@ PYBIND11_MODULE(appbuilder, m) {
     m.def("set_perf_profile", &set_perf_profile, "Set HTP perf profile.");
     m.def("rel_perf_profile", &rel_perf_profile, "Release HTP perf profile.");
 
+    // Output buffer pool used by model_inference() (see QNN_OutputPoolAlloc() in LibAppBuilder.hpp).
+    m.def("output_pool_trim", []() { QNN_OutputPoolTrim(); },
+          "Free all idle blocks held by the output buffer pool.");
+    m.def("output_pool_set_limit_mb", [](size_t mb) { return QNN_OutputPoolSetLimitMB(mb); }, py::arg("mb"),
+          "Set the output buffer pool idle limit in MB (0 disables pooling). Returns the previous limit.");
+    m.def("output_pool_get_limit_mb", []() { return QNN_OutputPoolGetLimitMB(); },
+          "Get the output buffer pool idle limit in MB.");
+    m.def("output_pool_get_idle_bytes", []() { return QNN_OutputPoolGetIdleBytes(); },
+          "Get the number of bytes currently held idle by the output buffer pool.");
+
 
     py::class_<ShareMemory>(m, "ShareMemory")
         .def(py::init<const std::string&, const size_t>());
+
+#if defined(APPBUILDER_ENABLE_TFLITE) || defined(APPBUILDER_ENABLE_TFLITE_CPU)
+    py::class_<TFLiteQnnContext>(m, "TFLiteQnnContext")
+        .def(py::init<const std::string&, const std::string&, const std::string&>(),
+             py::arg("model_name"), py::arg("model_path"), py::arg("backend_lib_path") = "")
+        .def("Inference", &TFLiteQnnContext::Inference, py::arg("input"), py::arg("graphIndex") = 0)
+        .def("getInputShapes", &TFLiteQnnContext::getInputShapes, py::arg("graphIdx") = 0)
+        .def("getOutputShapes", &TFLiteQnnContext::getOutputShapes, py::arg("graphIdx") = 0)
+        .def("getInputDataType", &TFLiteQnnContext::getInputDataType, py::arg("graphIdx") = 0)
+        .def("getOutputDataType", &TFLiteQnnContext::getOutputDataType, py::arg("graphIdx") = 0)
+        .def("getInputName", &TFLiteQnnContext::getInputName, py::arg("graphIdx") = 0)
+        .def("getOutputName", &TFLiteQnnContext::getOutputName, py::arg("graphIdx") = 0)
+        .def("getGraphName", &TFLiteQnnContext::getGraphName, py::arg("graphIdx") = 0)
+        .def("getProfilingEvent", &TFLiteQnnContext::getProfilingEvent)
+        .def("getProviderMode", &TFLiteQnnContext::getProviderMode)
+        .def("release", &TFLiteQnnContext::release);
+#endif
+
+#ifdef APPBUILDER_ENABLE_TFLITE_CPU
+    py::class_<TFLiteCpuContext, TFLiteQnnContext>(m, "TFLiteCpuContext")
+        .def(py::init<const std::string&, const std::string&, int>(),
+             py::arg("model_name"), py::arg("model_path"), py::arg("num_threads") = 1)
+        .def("Inference", &TFLiteCpuContext::Inference, py::arg("input"), py::arg("graphIndex") = 0)
+        .def("getInputShapes", &TFLiteCpuContext::getInputShapes, py::arg("graphIdx") = 0)
+        .def("getOutputShapes", &TFLiteCpuContext::getOutputShapes, py::arg("graphIdx") = 0)
+        .def("getInputDataType", &TFLiteCpuContext::getInputDataType, py::arg("graphIdx") = 0)
+        .def("getOutputDataType", &TFLiteCpuContext::getOutputDataType, py::arg("graphIdx") = 0)
+        .def("getInputName", &TFLiteCpuContext::getInputName, py::arg("graphIdx") = 0)
+        .def("getOutputName", &TFLiteCpuContext::getOutputName, py::arg("graphIdx") = 0)
+        .def("getGraphName", &TFLiteCpuContext::getGraphName, py::arg("graphIdx") = 0)
+        .def("getProfilingEvent", &TFLiteCpuContext::getProfilingEvent)
+        .def("getProviderMode", &TFLiteCpuContext::getProviderMode)
+        .def("release", &TFLiteCpuContext::release);
+#endif
+
+#if defined(APPBUILDER_ENABLE_EXECUTORCH)
+    py::class_<ExecuTorchContext>(m, "ExecuTorchContext")
+        .def(py::init<const std::string&, const std::string&, const std::string&>(),
+             py::arg("model_name"), py::arg("model_path"), py::arg("backend_lib_path") = "")
+        .def("Inference", &ExecuTorchContext::Inference, py::arg("input"), py::arg("graphIndex") = 0)
+        .def("getInputShapes", &ExecuTorchContext::getInputShapes, py::arg("graphIdx") = 0)
+        .def("getOutputShapes", &ExecuTorchContext::getOutputShapes, py::arg("graphIdx") = 0)
+        .def("getInputDataType", &ExecuTorchContext::getInputDataType, py::arg("graphIdx") = 0)
+        .def("getOutputDataType", &ExecuTorchContext::getOutputDataType, py::arg("graphIdx") = 0)
+        .def("getInputName", &ExecuTorchContext::getInputName, py::arg("graphIdx") = 0)
+        .def("getOutputName", &ExecuTorchContext::getOutputName, py::arg("graphIdx") = 0)
+        .def("getGraphName", &ExecuTorchContext::getGraphName, py::arg("graphIdx") = 0)
+        .def("getProfilingEvent", &ExecuTorchContext::getProfilingEvent)
+        .def("getProviderMode", &ExecuTorchContext::getProviderMode)
+        .def("release", &ExecuTorchContext::release);
+#endif
 
     py::class_<QNNContext>(m, "QNNContext")
         .def(py::init<const std::string&, const std::string&, const std::string&, const std::string&, bool, const std::string&, const std::string&, uint32_t, std::string, const std::vector<std::string>&>())

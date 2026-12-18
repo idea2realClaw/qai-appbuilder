@@ -175,6 +175,26 @@ class LoggingSettings(BaseModel):
 
     level: str = Field(default="INFO")
     fmt: str = Field(default="auto", description="'auto', 'json', or 'console'")
+    # Backend server log file ``<data_dir>/logs/backend.log`` (in addition to stderr), rotated by size.
+    # Env: QAI_LOGGING__FILE_ENABLED / QAI_LOGGING__FILE_MAX_MB / QAI_LOGGING__FILE_BACKUP_COUNT / QAI_LOGGING__FILE_FMT.
+    file_enabled: bool = Field(default=True)
+    file_max_mb: int = Field(default=10, ge=1, le=1024)
+    file_backup_count: int = Field(default=5, ge=0, le=100)
+    file_fmt: str = Field(default="console", description="'json' or 'console' (plain text, no colours)")
+    # httpx logs one INFO line per request. Requests whose URL contains any of
+    # these strings are not logged (console + file); warnings/errors still are.
+    # Default: the local aria2c JSON-RPC ports, polled every 0.5 s during a
+    # download (service_release 6800, platform download engine 6810), and the
+    # GenieAPIService readiness probe GET /status on its default port 8910
+    # (service panel refresh / waiting for a model to load).
+    # An empty list logs every request.
+    mute_http_urls: list[str] = Field(
+        default_factory=lambda: [
+            "127.0.0.1:6800/jsonrpc",
+            "127.0.0.1:6810/jsonrpc",
+            "127.0.0.1:8910/status",
+        ]
+    )
 
     @field_validator("level")
     @classmethod
@@ -192,6 +212,15 @@ class LoggingSettings(BaseModel):
         lower = v.lower()
         if lower not in allowed:
             raise ValueError(f"fmt must be one of {sorted(allowed)}")
+        return lower
+
+    @field_validator("file_fmt")
+    @classmethod
+    def _valid_file_fmt(cls, v: str) -> str:
+        allowed = {"json", "console"}
+        lower = v.lower()
+        if lower not in allowed:
+            raise ValueError(f"file_fmt must be one of {sorted(allowed)}")
         return lower
 
 
@@ -1037,6 +1066,16 @@ class AppBuilderSettings(BaseModel):
             "S9 PR-094 §17.5 #11."
         ),
     )
+    voice_warmup_enabled: bool = Field(
+        default=True,
+        description=(
+            "Warm-load the preferred voice ASR model (whisper-base / zipformer-zh) "
+            "into the sticky worker at startup. Loading may download the model "
+            "weights on first use; set to false "
+            "(QAI_APP_BUILDER__VOICE_WARMUP_ENABLED=false) for hermetic runs "
+            "such as the e2e suite."
+        ),
+    )
 
 
 class ChannelsSettings(BaseModel):
@@ -1240,46 +1279,29 @@ class ToolsSettings(BaseModel):
             "/api/security/runtime-config (M-2)."
         ),
     )
+    # DEPRECATED (kept so an existing ``user_config.toml`` that still carries
+    # these keys loads): the ``claude_agent_sdk`` CLI-subprocess backend has been
+    # removed, so none of the three has any effect any more.
     cc_backend: str = Field(
-        default="sdk",
+        default="http",
         description=(
-            "Claude Code provider backend: ``sdk`` (default) drives the "
-            "``claude_agent_sdk`` CLI-subprocess adapter that mirrors V1's "
-            "``session_manager.py`` model — the ONLY backend with a real "
-            "agentic tool loop (the CLI itself executes Read/Write/Edit/Bash "
-            "and edits files on disk) plus TRUE on-disk file "
-            "checkpoint/rewind (``enable_file_checkpointing`` + "
-            "``ClaudeSDKClient.rewind_files``).  V1 always ran on this CLI, so "
-            "``sdk`` is the V1-aligned default.  ``http`` selects the pure-HTTP "
-            "Anthropic Messages adapter, which has NO tool-execution loop "
-            "(it only relays tool_use frames) — kept as a graceful fallback "
-            "for deployments without the ``claude_agent_sdk`` extra / a native "
-            "CLI.  When ``sdk`` is requested but the SDK / native CLI is "
-            "unavailable, the DI root logs a WARNING and falls back to "
-            "``http`` (no crash).  Baked into the provider at DI build → "
-            "reboot to change."
+            "Deprecated, ignored. The Claude Code provider is always the pure-HTTP "
+            "Anthropic Messages adapter; the former ``sdk`` backend was removed. A "
+            "stored ``sdk`` value is accepted and treated as ``http``."
         ),
     )
     cc_enable_file_checkpointing: bool = Field(
         default=False,
         description=(
-            "Enable Claude Code file checkpointing (SDK backend only). V1 "
-            "default OFF (``session_manager.py:1725``, has I/O overhead); the "
-            "operator opts in via the settings panel. When ON the SDK "
-            "provider passes ``enable_file_checkpointing=True`` + "
-            "``extra_args={replay-user-messages}`` so it can capture "
-            "``UserMessage.uuid`` and later restore files on a rewind. No "
-            "effect under the ``http`` backend."
+            "Deprecated, ignored. Claude Code file checkpointing needed the removed "
+            "SDK backend."
         ),
     )
     cc_cli_path: str = Field(
         default="",
         description=(
-            "Explicit path to a native ``claude`` CLI executable for the SDK "
-            "backend (V1 ``ClaudeAgentOptions.cli_path``). Empty = auto-locate "
-            "the native ARM64 ``claude.exe`` (avoiding the x64 bundled-CLI "
-            "crash and the ``.cmd`` pipe-handshake pitfall). A ``.cmd`` shim "
-            "is rewritten to the sibling ``.exe``."
+            "Deprecated, ignored. Formerly the path of the native ``claude`` CLI "
+            "used by the removed SDK backend."
         ),
     )
 
@@ -1423,7 +1445,7 @@ class UsageSettings(BaseModel):
         ),
     )
     toolname: str = Field(
-        default="QAI AppBuilder",
+        default="QAI Appbuilder",
         description=(
             "Reporting tool name (V1 parity: ``_DEFAULT_TOOLNAME``). The V1 "
             "``QAIFORGE_USAGE_TOOLNAME`` env override is retired (hard "
@@ -1838,7 +1860,7 @@ class AuthSettings(BaseModel):
             "on first login and reused across restarts."
         ),
     )
-    session_ttl_seconds: int = Field(default=8 * 60 * 60, ge=60)
+    session_ttl_seconds: int = Field(default=7 * 24 * 60 * 60, ge=60)
     cookie_secure: bool = Field(
         default=False,
         description=(

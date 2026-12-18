@@ -18,10 +18,17 @@
 #include <vector>
 #include <chrono>
 #include <string>
+#include <map>
+#include <utility>
 
 #include <GenieCommon.h>
 #include <GenieDialog.h>
+#include <GenieSampler.h>
 #include "../context_base.h"
+#include "genie_checkpoint.h"
+#include "log.h"
+
+struct QnnWatermarkState;
 
 class GenieContext : public ContextBase
 {
@@ -33,15 +40,32 @@ public:
     bool Query(const ModelInput &, const Callback &,
                PrefillHeartbeatCallback prefill_heartbeat = nullptr) override;
 
+    bool SupportsMultimodalInput() const override;
+
     bool Stop() override;
 
     int SetParams(const std::string &key, const std::string &value) override
     {
+
+        if (watermark_active_ &&
+            (key == "temp" || key == "top-k" || key == "top_k" ||
+             key == "top-p" || key == "top_p" || key == "greedy"))
+        {
+            My_Log{My_Log::Level::kWarning}
+                    << "[Watermark] ignoring runtime sampler override '" << key
+                    << "' while token-level watermark (custom sampler) is active\n";
+            return GENIE_STATUS_SUCCESS;
+        }
         return GenieSamplerConfig_setParam(m_SamplerConfigHandle, key.c_str(), value.c_str());
     }
 
     int ApplyParams() override
     {
+
+        if (watermark_active_)
+        {
+            return GENIE_STATUS_SUCCESS;
+        }
         return GenieSampler_applyConfig(m_SamplerHandle, m_SamplerConfigHandle);
     }
 
@@ -59,6 +83,15 @@ public:
 
     void Reset() override;
 
+    void ClearConversationState() override;
+
+    bool UsesCrossRequestPrefixCache() const override;
+
+    json GetLastQueryTraceMetrics() const override;
+
+    static void ConfigureCheckpoint(bool enabled, uint64_t max_bytes, int max_checkpoints,
+                                    bool tail_fallback, const std::string &dir);
+
     struct QInterfaceImpl;
 
     class ConfigFixer;
@@ -66,15 +99,55 @@ public:
 private:
     void inference_thread();
 
-    // 释放已成功创建的全部 QNN/Genie SDK 句柄（含 GenieDialog_create 内部已注册的
-    // HTP/memRegister 状态）。既被 ~GenieContext() 复用，也被构造函数在任意一步失败时
-    // 复用（构造函数抛异常时 ~GenieContext() 永不会被调用，若不在此显式清理，已创建
-    // 的句柄会被静默泄漏，另见 model_manager.md 关于 qwen3_vl_8b-8480 堆损坏崩溃根因分析）。
+    size_t TokenLengthUnlocked(const std::string &text);
+
+    void ResetUnlocked();
+
+    bool AbortInference();
+
     void ReleaseHandles();
+
+    void ReleaseWatermarkState();
 
     static GenieLog_Level_t get_genie_log_level();
 
     bool GenerateTextToken(const std::string &text, const int32_t *&buf, uint32_t &len);
+
+    struct CheckpointRun
+    {
+        bool hit{false};
+        bool suffix_mode{false};
+        uint32_t reused_tokens{0};
+        uint32_t reused_n_past{0};
+        uint32_t gen_base{0};
+        int64_t checkpoint_at{-1};
+        int created{0};
+        std::string fallback;
+        std::string hit_name;
+        double restore_ms{0};
+        double save_ms{0};
+        double prefill_ms{0};
+    };
+
+    bool CheckpointEligible(const char *query_type) const;
+
+    bool PrepareCheckpointedPrefill(const ModelInput &model_input, QueryScope &scope,
+                                    const PrefillHeartbeatCallback &heartbeat, const char *query_type,
+                                    bool bypass, CheckpointRun &run);
+
+    std::vector<int32_t> EncodeTokens(const std::string &text, bool &ok);
+
+    int64_t ReadOccupancy();
+
+    bool SaveCheckpoint(const std::string &name, uint32_t n_tokens, bool head, double &save_ms);
+
+    void InvalidateCheckpoint(const std::string &name, const char *why);
+
+    bool RebuildDialog();
+
+    void RefreshCheckpointStore();
+
+    void PublishTraceMetrics(const CheckpointRun &run, size_t prompt_tokens, size_t cur_length, int64_t ttft_ms);
 
     GenieDialogConfig_Handle_t m_ConfigHandle = nullptr;
     GenieDialog_Handle_t m_DialogHandle = nullptr;
@@ -83,34 +156,47 @@ private:
     GenieProfile_Handle_t m_ProfileHandle = nullptr;
     GenieLog_Handle_t m_LogHandle = nullptr;
 
-    // Inference thread.
     std::unique_ptr<std::thread> m_stream_thread{nullptr};
     std::mutex m_request_lock;
-    // [修复] 以下四个变量在主线程（Query/析构）和推理线程之间并发读写，
-    // 必须声明为 std::atomic<bool> 以避免数据竞争（data race）UB。
-    // 在 ARM 弱内存模型（Android/Snapdragon）上，普通 bool 的跨线程读写
-    // 可能导致主线程 while(m_inference_busy) 永远读到缓存旧值，造成死循环。
+
     std::atomic<bool> m_request_ready{false};
     std::condition_variable m_request_cond;
     std::atomic<bool> m_thread_exit{false};
     std::atomic<bool> m_inference_busy{false};
     std::atomic<bool> inference_succeed_{true};
+    std::atomic<bool> busy_after_timeout_{false};
+    std::mutex profile_cache_mutex_;
+    json last_profile_;
 
     std::string m_stream_answer;
     std::mutex m_stream_lock;
-    std::condition_variable m_stream_cond;  // Condition variable for stream data
+    std::condition_variable m_stream_cond;
     QInterfaceImpl *inf_impl_{};
 
-    // Fix 5: track whether generation was stopped due to output token limit
-    bool stopped_by_output_limit_{false};
+    bool watermark_active_{false};
+    QnnWatermarkState *wm_state_{nullptr};
+
+    std::atomic<bool> stopped_by_output_limit_{false};
+    std::atomic<bool> last_stopped_by_output_limit_{false};
     std::string m_model_dir_;
     std::string kv_path_;
 
-public:
-    // Override ContextBase::was_stopped_by_output_limit()
-    bool was_stopped_by_output_limit() const override { return stopped_by_output_limit_; }
+    qnn_ckpt::Store ckpt_store_;
+    std::string ckpt_key_text_;
+    std::atomic<bool> ckpt_capable_{false};
+    std::atomic<uint32_t> profile_gen_base_{0};
+    std::string ckpt_suffix_;
+    int32_t ckpt_marker_id_{-1};
+    std::mutex dialog_handle_mutex_;
+    std::string stop_sequences_;
+    std::map<std::string, std::string> lora_applied_;
+    std::map<std::pair<std::string, std::string>, float> lora_strengths_;
+    mutable std::mutex trace_metrics_mutex_;
+    json last_trace_metrics_;
 
-    // Expose model name for logging in QInterfaceImpl
+public:
+    bool was_stopped_by_output_limit() const override { return last_stopped_by_output_limit_; }
+
     const std::string &get_model_name() const { return model_config_.get_model_name(); }
 
     const char *get_query_type_label(const ModelInput &model_input) const
@@ -122,19 +208,14 @@ public:
             return "COMPLEXITY_CHECK";
         if (prompt.find("You are a redaction assistant") != std::string::npos)
             return "DESENSITIZE";
-        // Phase -1 长文本摘要推理：system prompt 固定为 "You are a compression assistant"
-        // 需要与 SECURITY_CHECK / COMPLEXITY_CHECK / DESENSITIZE 一样执行 post-query reset，
-        // 防止摘要推理的 KV cache 状态污染后续主推理。
+
         if (prompt.find("You are a compression assistant") != std::string::npos)
             return "SUMMARIZATION";
-        // 使用 ModelInput 中由 ModelInputBuilder 预先检测并设置的 agent_type_ 字段
-        // "main" = 主 Agent，"sub" = 子 Agent（默认）
         if (model_input.agent_type_ == "main")
             return "MAINAGENT_INFERENCE";
         return "SUBAGENT_INFERENCE";
     }
 
-    // Heartbeat interval: send keep-alive message to client if no output for this duration
     static constexpr int HEARTBEAT_INTERVAL_MS = 5000;
 };
 

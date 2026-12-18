@@ -64,6 +64,7 @@ if PLATFORM in ("wos", "x86_win"):
         ("audio",           "whisper_tiny_en",               r"models\audio\speech_recognition\whisper_tiny_en\python\whisper_tiny_en.py",              None),
         ("audio",           "yamnet",                        r"models\audio\audio_classification\yamnet\python\yamnet.py",                              None),
         ("audio",           "zipformer",                     r"models\audio\speech_recognition\zipformer\python\zipformer.py",                          None),
+        ("audio",           "pyannote_speaker_diarization",  r"models\audio\speaker_diarization\Pyannote-Speaker-Diarization\python\Pyannote-Speaker-Diarization.py", ["Windows"]),
 
         # ── computervision ─────────────────────────────────────────────────────
         ("computervision",  "aotgan",                        r"models\computer_vision\image_editing\aotgan\python\aotgan.py",                            None),
@@ -135,6 +136,7 @@ else:
         # ── multimodal ─────────────────────────────────────────────────────────
         ("multimodal",      "easy_ocr",                      r"models/multimodal/image_to_text/easy_ocr/python/easy_ocr.py",                            None),
         ("multimodal",      "nomic_embed_text",              r"models/multimodal/text_embedding/nomic_embed_text/python/nomic_embed_text.py",           None),
+        ("multimodal",      "nomic_embed_text_dlc",           r"models/multimodal/text_embedding/nomic_embed_text/python/nomic_embed_text_dlc.py",        ["Linux"]),
         ("multimodal",      "openai_clip",                   r"models/multimodal/image_classification/openai_clip/python/openai_clip.py",               None),
         ("multimodal",      "opus_mt_zh_en",                 r"models/multimodal/translation/opus_mt_zh_en/python/opus_mt_zh_en.py",                None),
         # qwen_vl requires Linux (aarch64-oe-linux) runtime; not supported on WoS
@@ -213,7 +215,7 @@ def run_model(model_name: str, extra_args: str = ""):
 def interactive_menu():
     """Show an interactive numbered menu and run the selected model."""
     print("\n" + "="*60)
-    print("  QAI AppBuilder – Sample Model Launcher")
+    print("  QAI Appbuilder – Sample Model Launcher")
     print("="*60)
     index_map = list_models()
 
@@ -257,7 +259,7 @@ def interactive_menu():
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Interactive launcher for QAI AppBuilder sample models.",
+        description="Interactive launcher for QAI Appbuilder sample models.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )

@@ -110,8 +110,13 @@ async def abortable_frames(
     *,
     frame_stall_budget_s: float = 600.0,
     poll_seconds: float = 0.05,
+    on_stall: Callable[[float], None] | None = None,
 ) -> AsyncIterator[StreamFrame]:
     """Yield from *stream_frames* but stop promptly when *handle* fires.
+
+    ``on_stall`` (optional, diagnostics only) is called with the stalled
+    seconds when the stall budget ends the stream, so the caller can report
+    the turn as stalled instead of completed. It must not raise.
 
     Two failsafes:
 
@@ -151,8 +156,14 @@ async def abortable_frames(
                 ):
                     _log.warning(
                         "chat.streaming.frame_stream_stalled",
-                        stall_seconds=_since_last_frame,
+                        stall_seconds=round(_since_last_frame, 1),
+                        stall_budget_s=frame_stall_budget_s,
                     )
+                    if on_stall is not None:
+                        try:
+                            on_stall(_since_last_frame)
+                        except Exception:  # noqa: BLE001 - diagnostics only
+                            pass
                     return
                 continue
             task = pending
@@ -161,6 +172,15 @@ async def abortable_frames(
                 frame = task.result()
             except StopAsyncIteration:
                 return
+            if frame.frame_type is StreamFrameType.LIVENESS_PULSE:
+                # Internal keep-alive from an on-device adapter (e.g. the
+                # daemon's prefill heartbeat during a long pure-prefill
+                # phase with zero generated tokens). Proves the upstream is
+                # alive, so it resets the stall watchdog like a meaningful
+                # frame would -- but it carries no content and no consumer
+                # needs it, so it is swallowed here, never yielded.
+                _since_last_frame = 0.0
+                continue
             if is_meaningful_stream_frame(frame):
                 _since_last_frame = 0.0
             yield frame

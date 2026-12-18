@@ -17,10 +17,12 @@
 
 import type { MessageSchema } from "./schema";
 import aiCoding from "./zh-TW/aiCoding";
+import aiHubDevice from "./zh-TW/aiHubDevice";
 import app from "./zh-TW/app";
 import appBuilder from "./zh-TW/appBuilder";
 import appConfig from "./zh-TW/appConfig";
 import auth from "./zh-TW/auth";
+import builderEnv from "./zh-TW/builderEnv";
 import channels from "./zh-TW/channels";
 import chat from "./zh-TW/chat";
 import chatErrors from "./zh-TW/chatErrors";
@@ -35,6 +37,7 @@ import depBroker from "./zh-TW/depBroker";
 import downloads from "./zh-TW/downloads";
 import error from "./zh-TW/error";
 import execBroker from "./zh-TW/execBroker";
+import extensions from "./zh-TW/extensions";
 import feishu from "./zh-TW/feishu";
 import favorites from "./zh-TW/favorites";
 import fontSize from "./zh-TW/fontSize";
@@ -85,10 +88,12 @@ import userMessageJump from "./zh-TW/userMessageJump";
 
 const zh_TW: MessageSchema = {
   aiCoding,
+  aiHubDevice,
   app,
   appBuilder,
   appConfig,
   auth,
+  builderEnv,
   channels,
   chat,
   chatErrors,
@@ -103,6 +108,7 @@ const zh_TW: MessageSchema = {
   downloads,
   error,
   execBroker,
+  extensions,
   feishu,
   favorites,
   fontSize,

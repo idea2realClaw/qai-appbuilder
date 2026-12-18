@@ -20,12 +20,18 @@ struct ModelInput
 {
     std::string system_;
     std::string text_;
+    std::string rethink_text_;
     std::string image_;
     std::string audio_;
-    // Agent 类型标记：由 ModelInputBuilder 在构建时设置
-    // "main" = 主 Agent（system prompt 含 "agent=main"）
-    // "sub"  = 子 Agent（默认值）
     std::string agent_type_ = "sub";
+    int think_time_budget_s_ = 0;
+    int think_min_tokens_ = 0;
+    int think_max_tokens_ = 0;
+    int think_ctx_reserve_ = 0;
+
+    bool think_force_min_floor_ = false;
+
+    bool skip_checkpoint_save_ = false;
 };
 
 struct PromptType : public BaseEnum
@@ -51,7 +57,6 @@ struct PromptType : public BaseEnum
         }
     }
 };
-
 
 struct ModelType : public BaseEnum
 {
@@ -201,4 +206,4 @@ struct QNNEmbedding
     void Clean();
 };
 
-#endif //MODEL_TYPE_H
+#endif

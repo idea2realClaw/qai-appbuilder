@@ -1,0 +1,5 @@
+{
+  "backend": "gguf",
+  "device": "gpu",
+  "context_size": 32768
+}

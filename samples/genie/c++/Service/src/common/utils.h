@@ -49,12 +49,8 @@ struct File
                                const std::string &part,
                                std::vector<std::string> *files = nullptr);
 
-    // 优先返回 model_dir + "/genie_config.json"（若存在），否则回退返回 model_dir + "/config.json"。
-    // 不强制返回路径实际存在，调用点保留原有的 IsFileExist 判断逻辑。
     static std::string ResolveModelConfigPath(const std::string &model_dir);
 
-    // 把 file_path（若为相对路径则先相对 base_dir 展开）weakly_canonical 规范化后向上 levels 级，
-    // 层级不足/规范化失败时返回空字符串，由调用点决定回退策略。
     static std::string DeriveAncestorDir(const std::string &file_path,
                                          const std::string &base_dir,
                                          int levels);
@@ -128,7 +124,6 @@ inline std::string str_replace(const std::string &str, const std::string &from, 
 template<typename T>
 T get_json_value(const json &jsonData, const std::string &key, const T &defaultValue);
 
-
 inline std::string json_to_str(const json &data)
 {
     return data.dump(-1, ' ', false, json::error_handler_t::replace);
@@ -170,13 +165,6 @@ inline std::string escape_string(const std::string &input)
     return result;
 }
 
-/**
- * Sanitize invalid UTF-8 byte sequences in-place.
- * Replaces any invalid UTF-8 byte with '?' to prevent Rust tokenizer
- * (GenieTokenizer_encode / GenieDialog_query) from panicking with Utf8Error.
- *
- * Returns true if any invalid bytes were found and replaced.
- */
 inline bool sanitize_utf8_inplace(std::string& input)
 {
     bool has_invalid = false;
@@ -184,10 +172,10 @@ inline bool sanitize_utf8_inplace(std::string& input)
     {
         unsigned char byte = static_cast<unsigned char>(input[i]);
         if ((byte & 0x80) == 0) {
-            // ASCII single-byte character, valid
+
             ++i;
         } else if ((byte & 0xE0) == 0xC0) {
-            // 2-byte sequence
+
             if (i + 1 < input.size() &&
                 (static_cast<unsigned char>(input[i+1]) & 0xC0) == 0x80) {
                 i += 2;
@@ -197,7 +185,7 @@ inline bool sanitize_utf8_inplace(std::string& input)
                 ++i;
             }
         } else if ((byte & 0xF0) == 0xE0) {
-            // 3-byte sequence
+
             if (i + 2 < input.size() &&
                 (static_cast<unsigned char>(input[i+1]) & 0xC0) == 0x80 &&
                 (static_cast<unsigned char>(input[i+2]) & 0xC0) == 0x80) {
@@ -208,7 +196,7 @@ inline bool sanitize_utf8_inplace(std::string& input)
                 ++i;
             }
         } else if ((byte & 0xF8) == 0xF0) {
-            // 4-byte sequence
+
             if (i + 3 < input.size() &&
                 (static_cast<unsigned char>(input[i+1]) & 0xC0) == 0x80 &&
                 (static_cast<unsigned char>(input[i+2]) & 0xC0) == 0x80 &&
@@ -220,7 +208,7 @@ inline bool sanitize_utf8_inplace(std::string& input)
                 ++i;
             }
         } else {
-            // Invalid leading byte (continuation byte or out-of-range byte)
+
             input[i] = '?';
             has_invalid = true;
             ++i;
@@ -231,30 +219,20 @@ inline bool sanitize_utf8_inplace(std::string& input)
 
 inline void clean_control_characters_inplace(std::string& input)
 {
-    // Pass 1: Replace ASCII control characters (< 0x20) except whitespace
+
     for (char& c : input)
     {
         unsigned char uc = static_cast<unsigned char>(c);
-        // Keep printable ASCII (>= 0x20), UTF-8 bytes (>= 0x80), and specific whitespace
-        // Replace invalid control characters (like \0) with a safe placeholder
+
         if (uc < 0x20 && uc != '\n' && uc != '\r' && uc != '\t')
         {
             c = '?';
         }
     }
 
-    // Pass 2: Fix invalid UTF-8 multi-byte sequences
-    // This prevents Rust tokenizer (GenieTokenizer_encode / GenieDialog_query) from panicking
-    // with "Utf8Error" when it receives invalid UTF-8 byte sequences.
     sanitize_utf8_inplace(input);
 }
 
-// Buffers raw text fed in incrementally (e.g. one LLM token at a time) and only forwards
-// complete UTF-8 characters to the callback, holding back any trailing partial multi-byte
-// sequence until the continuation bytes arrive. This is the correct fix for streaming output
-// (as opposed to sanitize_utf8_inplace, which replaces bytes and would corrupt every
-// multi-byte character that happens to be split across a token boundary).
-// https://github.com/alibaba/MNN/blob/master/apps/Android/MnnLlmChat/app/src/main/cpp/utf8_stream_processor.hpp
 class Utf8StreamProcessor
 {
 public:
@@ -299,22 +277,11 @@ private:
     std::function<void(std::string &)> callback;
 };
 
-/**
- * Advance a byte offset within a UTF-8 string forward until it points to the start of a valid
- * UTF-8 character (or the end of the string).  Use this to fix up an offset that was computed
- * by raw byte arithmetic and may therefore land in the middle of a multi-byte sequence.
- *
- * @param str    The UTF-8 string
- * @param offset Byte offset that may be inside a multi-byte character
- * @return       The smallest offset >= the input that is either the end of the string or the
- *               first byte of a valid UTF-8 character (i.e. not a continuation byte 10xxxxxx)
- */
 inline size_t utf8_align_start(const std::string &str, size_t offset)
 {
     const uint8_t *data = reinterpret_cast<const uint8_t *>(str.data());
     size_t len = str.size();
-    // Continuation bytes have the pattern 10xxxxxx (0x80..0xBF).
-    // Skip forward past any continuation bytes so we land on a leading byte.
+
     while (offset < len && (data[offset] & 0xC0) == 0x80)
     {
         ++offset;
@@ -322,15 +289,6 @@ inline size_t utf8_align_start(const std::string &str, size_t offset)
     return offset;
 }
 
-/**
- * Safely truncate a UTF-8 string to a maximum byte length without breaking multi-byte characters.
- * If the string is longer than max_bytes, it will be truncated and suffix will be appended.
- *
- * @param str The input UTF-8 string
- * @param max_bytes Maximum number of bytes (not characters) to keep
- * @param suffix Suffix to append when truncated (default: "...")
- * @return Truncated string with valid UTF-8 encoding
- */
 inline std::string safe_utf8_truncate(const std::string &str, size_t max_bytes, const std::string &suffix = "...")
 {
     if (str.length() <= max_bytes)
@@ -338,7 +296,6 @@ inline std::string safe_utf8_truncate(const std::string &str, size_t max_bytes, 
         return str;
     }
 
-    // Reserve space for suffix
     size_t target_length = max_bytes > suffix.length() ? max_bytes - suffix.length() : 0;
     if (target_length == 0)
     {
@@ -353,36 +310,34 @@ inline std::string safe_utf8_truncate(const std::string &str, size_t max_bytes, 
     {
         uint8_t byte = data[i];
 
-        // Determine the number of bytes in this UTF-8 character
         int char_bytes = 1;
         if ((byte & 0x80) == 0)
         {
-            // Single-byte character (0xxxxxxx)
+
             char_bytes = 1;
         }
         else if ((byte & 0xE0) == 0xC0)
         {
-            // Two-byte character (110xxxxx)
+
             char_bytes = 2;
         }
         else if ((byte & 0xF0) == 0xE0)
         {
-            // Three-byte character (1110xxxx)
+
             char_bytes = 3;
         }
         else if ((byte & 0xF8) == 0xF0)
         {
-            // Four-byte character (11110xxx)
+
             char_bytes = 4;
         }
         else
         {
-            // Invalid UTF-8 start byte, skip it
+
             i++;
             continue;
         }
 
-        // Check if the complete character fits within the target length
         if (i + char_bytes <= target_length)
         {
             safe_length = i + char_bytes;
@@ -390,12 +345,81 @@ inline std::string safe_utf8_truncate(const std::string &str, size_t max_bytes, 
         }
         else
         {
-            // The character would be cut off, stop here
+
             break;
         }
     }
 
     return str.substr(0, safe_length) + suffix;
+}
+
+inline double EstimateCjkAwareBytesPerToken(const std::string &text,
+                                            double cjk_bytes_per_token,
+                                            double ascii_bytes_per_token)
+{
+    if (text.empty() || cjk_bytes_per_token <= 0.0 || ascii_bytes_per_token <= 0.0)
+    {
+        return (ascii_bytes_per_token > 0.0) ? ascii_bytes_per_token : 4.0;
+    }
+
+    const uint8_t *data = reinterpret_cast<const uint8_t *>(text.data());
+    size_t len = text.size();
+    size_t cjk_bytes = 0;
+    size_t i = 0;
+    while (i < len)
+    {
+        uint8_t byte = data[i];
+        int char_bytes = 1;
+        uint32_t code_point = byte;
+        if ((byte & 0x80) == 0)
+        {
+            char_bytes = 1;
+            code_point = byte;
+        }
+        else if ((byte & 0xE0) == 0xC0)
+        {
+            char_bytes = 2;
+            code_point = byte & 0x1F;
+        }
+        else if ((byte & 0xF0) == 0xE0)
+        {
+            char_bytes = 3;
+            code_point = byte & 0x0F;
+        }
+        else if ((byte & 0xF8) == 0xF0)
+        {
+            char_bytes = 4;
+            code_point = byte & 0x07;
+        }
+        else
+        {
+
+            ++i;
+            continue;
+        }
+        for (int k = 1; k < char_bytes && i + k < len; ++k)
+        {
+            code_point = (code_point << 6) | (data[i + k] & 0x3F);
+        }
+
+        if ((code_point >= 0x4E00 && code_point <= 0x9FFF) ||
+            (code_point >= 0x3400 && code_point <= 0x4DBF) ||
+            (code_point >= 0x3000 && code_point <= 0x303F) ||
+            (code_point >= 0xFF00 && code_point <= 0xFFEF))
+        {
+            cjk_bytes += static_cast<size_t>(char_bytes);
+        }
+        i += static_cast<size_t>(char_bytes);
+    }
+
+    size_t other_bytes = (len > cjk_bytes) ? (len - cjk_bytes) : 0;
+    double estimated_tokens = static_cast<double>(cjk_bytes) / cjk_bytes_per_token +
+                              static_cast<double>(other_bytes) / ascii_bytes_per_token;
+    if (estimated_tokens <= 0.0)
+    {
+        return ascii_bytes_per_token;
+    }
+    return static_cast<double>(len) / estimated_tokens;
 }
 
 #endif

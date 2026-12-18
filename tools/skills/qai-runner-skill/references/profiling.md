@@ -8,6 +8,25 @@ Collect and visualize per-layer profiling data for QNN and SNPE models running o
 - A compiled model (`.so` / `.dlc` / `.bin`)
 - Google Chrome (for trace visualization, optional )
 
+## Profiling Is Diagnostic Only
+
+Profiling changes the execution path and timing (`enable_profiling=True`
+routes through `qnn-net-run`; linting inflates execution ~10x). Never use
+profiling-run latency as the performance result. Latency/FPS acceptance uses
+the wrapper with profiling OFF; see the benchmark protocol in
+[`references/optimization.md`](optimization.md#benchmark-protocol-wrapper-profiling-off).
+
+## Choosing a Profiling Level (QNN HTP)
+
+| Goal | Level | Needs a `.bin` regenerated with profiling options? | Output to read |
+|---|---|---|---|
+| Split latency into host / RPC / HTP accelerator | `--profiling_level basic` | No | `NetRun`, `RPC (execute) time`, `QNN accelerator (execute) time` |
+| Per-op cycles, parallelism, wait, HW resources | `--profiling_level backend` + config `"profiling_level": "linting"` | No (verified on QAIRT 2.48) | `libQnnHtpProfilingReader` text; relative cycles only |
+| Op trace timeline, QHAS report | `--profiling_level detailed --profiling_option optrace` | Yes for `.bin` (see below) | Chrome trace / QHAS HTML |
+
+Start with `basic`, then `linting`; use `optrace` only when a timeline or QHAS
+view is needed.
+
 ## QNN Profiling
 
 When using the ONNX wrapper inference (`onnxwrapper`), the profiling path depends on the model format:
@@ -77,7 +96,7 @@ ${env:QAIRT_SDK_ROOT}\bin\x86_64-windows-msvc\qnn-profile-viewer.exe `
     --output chromeTrace.json `
     --schematic qnn-onnx-convert_gernerated_bin.bin `
     --config optrace_config.json
-    
+
 ```
 
 > ⚠️ **CAUTION**: Under detailed HTP `optrace` profiling, the Chrometrace reader library (`libQnnChrometraceProfilingReader.so` on Linux, `QnnChrometraceProfilingReader.dll` on Windows) may fail with `Error printing stats.` due to incompatibilities with microsecond cycle metrics. If this occurs, use the following robust fallback strategies:
@@ -120,7 +139,18 @@ ${env:QAIRT_SDK_ROOT}\bin\x86_64-windows-msvc\qnn-profile-viewer.exe `
 >     --input qairt_profile_output/profile_json.json \
 >     --output qairt_profile_output/chromeTrace.json
 > ```
-> This script dynamically discovers HTP execution cycles and microsecond times directly from the JSON messages, scaling and mapping cycles into microsecond-based timelines to completely bypass native reader visualization crashes.
+> It dynamically discovers HTP execution cycles and microsecond times directly from the JSON
+> messages, scaling and mapping cycles into microsecond-based timelines to completely bypass
+> native reader visualization crashes.
+>
+> 🔻 **EXTERNAL DEPENDENCY — not shipped with this skill.** `convert_qnn_to_trace.py` is
+> **not** vendored in this repository; there is no copy under `scripts/`. Do not go looking
+> for it. **If the `aipc-toolkit` skill is unavailable, skip the Chrome-trace conversion**
+> and use one of:
+> - **Fallback A** above (`libQnnHtpProfilingReader`) — richest per-layer HTP cycle stats,
+>   human-readable on stdout; this is the recommended substitute.
+> - **Fallback C** below (default reader → CSV) for a quick tabular per-op breakdown.
+> - the raw `profile_json.json` from this step, read directly.
 >
 > **Fallback C: Standard CSV (Default Reader)**
 > ```bash
@@ -151,6 +181,55 @@ See the [Additional CLI Options](host_context_binary_gen.md#additional-cli-optio
 
 **Steps 2–5**: Same as the model library path above, using the newly generated `.bin` as the model path.
 
+#### QNN linting profiling (deployment context binary)
+
+Linting gives per-op `Cycles`, `Wait (Scheduler)`, `Overlap`,
+`Overlap (wait)` and `Resources`. It runs on the deployment context binary:
+the same `.bin` that the wrapper loads, generated **without** profiling
+options. No profiling-instrumented `.bin` is needed. Run it with `qnn-net-run`
+on the target, using the target-architecture `libQnnHtpNetRunExtensions`
+library:
+
+```bash
+cat > lint.conf <<'EOF'
+{"devices":[{"profiling_level":"linting","cores":[{"perf_profile":"burst"}]}]}
+EOF
+cat > lint_ext.json <<EOF
+{"backend_extensions":{
+  "shared_library_path":"$QAIRT_SDK_ROOT/lib/<target-arch>/libQnnHtpNetRunExtensions.so",
+  "config_file_path":"lint.conf"}}
+EOF
+qnn-net-run --retrieve_context model.bin --backend libQnnHtp.so \
+  --input_list input_list.txt --profiling_level backend \
+  --config_file lint_ext.json --num_inferences "${LINT_RUNS:-5}" --output_dir lint
+qnn-profile-viewer --input_log lint/qnn-profiling-data_0.log \
+  --reader libQnnHtpProfilingReader.so --output lint_view.txt
+```
+
+Field definitions (HTP ops run one after another on a main thread; HVX/DMA
+work for other ops can run in the background):
+
+| Field | Definition |
+|---|---|
+| `Cycles` | Cycles the op spends executing on the main thread. |
+| `Wait (Scheduler)` | Cycles the main thread waits between the previous op and this op (scheduling, or waiting for background HVX/DMA work). |
+| `Overlap` | Cycles during this op's execution in which at least one background op also runs. |
+| `Overlap (wait)` | Same as `Overlap`, but counted during this op's `Wait` period. |
+| `Resources` | Hardware units the op uses: `HVX` (vector), `HMX` (matrix), `DMA` (data movement). |
+| `Accelerator (critical path execute) time` | Total main-thread cycles of the graph. |
+
+A background op that the main thread is waiting on does not count as overlap.
+Ops listed under an overlap entry (max 10) are the contributing background ops.
+An op with `0` cycles is usually fused into a neighbor.
+
+Reading rules:
+- Use relative cycles, not times (execution is inflated ~10x under linting).
+- Discard the first execution; it includes VTCM acquire and HVX/HMX power-on.
+- Check `sum(op cycles) / critical path cycles ~= 1` before trusting a parse.
+
+Derived metrics and hotspot triggers: see
+[`references/optimization.md`](optimization.md#linting-profiling-per-op-cycles-and-parallelism).
+
 ## SNPE Profiling
 
 When `enable_profiling=True` and the model is a `.dlc` file, the wrapper routes inference through `snpe-net-run` with profiling flags forwarded — equivalent to the direct invocation shown in Step 1 below.
@@ -173,7 +252,7 @@ This writes `SNPEDiag_0.log` (and optionally `SNPEDiag_1.log`, …) to `snpe_out
 - Use `--profiling_level detailed` when you need the human-readable per-layer timings and overall performance summary.
 - Use `--profiling_level linting` when you need Chrome Trace export via `snpe-diagview --chrometrace`.
 
-When using the `aipc` launcher + `onnxwrapper.py`, SNPE profiling level can be selected via:
+When using the `qai` launcher + `onnxwrapper.py`, SNPE profiling level can be selected via:
 - `QAI_SNPE_PROFILING_LEVEL=detailed` (default)
 - `QAI_SNPE_PROFILING_LEVEL=linting`
 
@@ -228,14 +307,17 @@ Notes:
 
 ## Key Points
 - **QNN `.so`/`.dlc`:** Set `enable_profiling=True` directly — no pre-step needed
-- **QNN `.bin`:** Must regenerate context binary with `--profiling` before collecting data
+- **QNN `.bin`:** Must regenerate context binary with profiling options (`--profiling_level detailed --profiling_option optrace`) before collecting optrace data; `basic` and `linting` work on the deployment `.bin` (generated without profiling options)
+- **Profiling is diagnostic only:** never report profiling-run latency as the performance result
 - **SNPE `.dlc`:** `enable_profiling=True` routes through `snpe-net-run` automatically
 - **SNPE `snpe-diagview`:** Always keep both CSV and full stdout text; users often need the printed `Per-Layer Execution Times` section
 - **Output format:** All paths produce a `chromeTrace.json` viewable in `chrome://tracing`
 
 ## Common Issues
 - **No profiling output:** Verify the output directory (`qairt_profile_output/` or `snpe_output/`) exists after inference
-- **Context binary missing optrace:** Regenerate with `--profiling` flag; existing `.bin` files without instrumentation will not produce profiling data
+- **Context binary missing optrace:** Regenerate with profiling options; existing `.bin` files without instrumentation will not produce optrace data (basic/linting still work)
+- **Linting times look ~10x too slow:** expected; compare cycles only
+- **Profiling numbers identical to a previous run:** `qnn-net-run` reusing an `--output_dir` writes `qnn-profiling-data_1.log` (then `_2`, ...) and leaves the old `_0.log`. Use a fresh output directory per run, or read the newest log
 - **Chrometrace reader library fails with `Error printing stats.`**: This is a known compatibility issue under HTP `optrace` detailed profiling. Use Fallbacks A, B, or C to parse the log instead.
 - **Missing per-layer text in final results:** The agent likely kept only the CSV. Re-run `snpe-diagview` and save stdout to `snpe-diagview_stdout.txt`.
 
@@ -275,6 +357,11 @@ This will automatically output the following elite diagnostic reports in the out
 
 ## Identifying Potential Performance Issues
 
+For quantitative triggers (op share, parallelism, layout-edge share) and the
+lever to try for each, use the Diagnostics and Lever Table sections of
+[`references/optimization.md`](optimization.md). The list below is a general
+checklist.
+
 When analyzing profiling data, watch for these common bottlenecks:
 
 - **CPU Fallback**: Operations that unexpectedly execute on the CPU instead of the hardware accelerator (HTP/GPU), causing significant latency spikes
@@ -285,4 +372,4 @@ When analyzing profiling data, watch for these common bottlenecks:
 - **Data Format Conversions**: Expensive layout or precision conversions (e.g., float32 ↔ int8) between operators that add significant overhead
 - **Suboptimal Kernel Selection**: Operations using slower implementations when faster alternatives are available; compare per-op execution times against expected performance
 - **Load Imbalance**: Uneven computation distribution across accelerator resources (e.g., under-utilized HTP cores), leaving processing capability idle
-- **Input/Output Bottlenecks**: Model input preprocessing and output postprocessing times dominating overall latency; optimize I/O transfer and format conversions 
+- **Input/Output Bottlenecks**: Model input preprocessing and output postprocessing times dominating overall latency; optimize I/O transfer and format conversions

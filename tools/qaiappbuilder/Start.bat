@@ -45,7 +45,7 @@ setlocal EnableDelayedExpansion
 
 echo.
 echo  +------------------------------------------+
-echo  ^|   QAI ModelBuilder  -  Starting...       ^|
+echo  ^|   QAI Appbuilder  -  Starting...       ^|
 echo  +------------------------------------------+
 echo.
 
@@ -126,7 +126,7 @@ if not defined HOST_ARCH (
 )
 set "VENV_DIR_NAME=.venv_arm64_313"
 if /i "%HOST_ARCH%"=="x64" set "VENV_DIR_NAME=.venv_x64_313"
-set "VENV=%LOCALAPPDATA%\QAIModelBuilder\envs\%VENV_DIR_NAME%"
+set "VENV=%~dp0envs\%VENV_DIR_NAME%"
 set "PYTHON=%VENV%\Scripts\python.exe"
 
 REM Route Python bytecode caches out of the source tree into data\caches\pycache
@@ -146,12 +146,12 @@ if exist "%PORTABLE_GIT_DIR%\cmd\git.exe" (
 
 REM -- 2. Determine Python interpreter ----------------------------------------
 if exist "%PYTHON%" (
-    echo [INFO] Using venv Python: %PYTHON%
+    echo [INFO] Using venv Python: "%PYTHON%"
     goto :set_env
 )
 
 REM System Python fallback
-echo [INFO] Venv not found at %VENV%, trying system Python...
+echo [INFO] Venv not found at "%VENV%", trying system Python...
 where python >nul 2>&1
 if not errorlevel 1 (
     set "PYTHON=python"
@@ -173,7 +173,7 @@ exit /b 1
 REM -- Set PYTHONPATH for src layout ------------------------------------------
 set "PYTHONPATH=src;."
 cd /d "%ROOT_DIR%"
-echo [INFO] Application source root: %ROOT_DIR%
+echo [INFO] Application source root: "%ROOT_DIR%"
 "%PYTHON%" -c "import qai; print('[INFO] Application qai source: ' + qai.__file__)"
 
 REM -- Resolve backend port(s) from the single source of truth ---------------
@@ -234,7 +234,7 @@ start "" /b cmd /c ""%PYTHON%" -m apps.cli._endpoint_helper wait-and-open --time
 
 REM -- 5. Launch the server in THIS console (foreground) ---------------------
 REM CRITICAL FIX (orphan daemon on window close):
-REM   Previously this used ``start "QAI ModelBuilder" cmd /k <command>`` which
+REM   Previously this used ``start "QAI Appbuilder" cmd /k <command>`` which
 REM   spawned the supervisor in a SEPARATE, NEW console window and let this
 REM   .bat exit immediately. That detached the supervisor from the window the
 REM   user actually launched from: closing the original/launch window sent NO
